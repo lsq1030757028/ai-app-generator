@@ -135,13 +135,30 @@ try {
   await judgePage.getByRole('textbox', { name: '应用需求' }).waitFor();
   await judgePage.getByRole('button', { name: '新建项目', exact: true }).click();
   await judgePage.getByRole('heading', { name: '先配置模型，再新建项目' }).waitFor();
-  assert.deepEqual(await (await judgeB.request.get(`${origin}/api/projects`)).json(), []);
+  const projectList = judgePage.getByRole('navigation', { name: '项目列表' });
+  const filter = judgePage.getByLabel('项目范围');
+  assert.equal(await filter.inputValue(), 'active');
+  for (const title of ['Judge project', 'Original receipt']) {
+    await projectList.getByRole('button', { name: title, exact: true }).click();
+    await judgePage.getByRole('button', { name: '归档项目', exact: true }).click();
+    await judgePage.getByRole('button', { name: '确认归档', exact: true }).click();
+    await projectList.getByRole('button', { name: title, exact: true }).waitFor({ state: 'hidden' });
+  }
+  await judgePage.getByRole('heading', { name: '没有进行中的项目' }).waitFor();
+  await judgePage.getByRole('button', { name: '查看已归档的项目' }).click();
+  await projectList.getByRole('button', { name: /Judge project/ }).click();
+  await judgePage.getByRole('button', { name: '恢复项目', exact: true }).click();
+  await projectList.getByRole('button', { name: /Judge project/ }).waitFor({ state: 'hidden' });
   await judgePage.reload();
+  await projectList.getByRole('button', { name: 'Judge project', exact: true }).waitFor();
+  assert.equal(await filter.inputValue(), 'active');
+  assert.equal(await projectList.getByRole('button', { name: /Original receipt/ }).count(), 0);
+  assert.deepEqual(await (await judgeB.request.get(`${origin}/api/projects`)).json(), []);
   await judgePage.getByRole('button', { name: '退出工作台' }).click();
   await judgePage.getByLabel('邀请码').waitFor();
   assert.equal((await judgeA.request.get(`${origin}/api/projects`)).status(), 401);
   assert.equal(await judgePage.evaluate(() => Object.values(localStorage).some((value) => value.includes('fixture-reviewer-code'))), false);
-  console.log('PASS invite-only login, project owner recovery, reviewer isolation, API Key privacy and sign-out');
+  console.log('PASS invite access, reviewer model setup, retained creation, active and archived project lists, reviewer isolation and sign-out');
 } finally {
   await browser?.close();
   if (child.exitCode === null) {

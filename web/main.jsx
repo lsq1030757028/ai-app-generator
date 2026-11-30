@@ -1255,7 +1255,7 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
         onClick={() => archived ? toggleArchive() : setConfirmArchive(true)}>{archived ? '恢复项目' : '归档项目'}</button>
     </div>
     {confirmArchive && <div className="run-card" role="group" aria-label="确认归档项目">
-      <p>归档会暂停该项目的预览与编辑。项目、版本和已保存的记录会保留，可从项目列表恢复。</p>
+      <p>归档后，项目会移出进行中列表。版本和已保存的记录会保留，可在「已归档」中恢复。</p>
       <div className="form-actions"><button type="button" onClick={() => toggleArchive()}>确认归档</button>
         <button type="button" className="secondary" onClick={() => setConfirmArchive(false)}>返回项目</button></div>
     </div>}
@@ -1374,7 +1374,7 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
 function Workspace({ access }) {
   const [projects, setProjects] = useState(null);
   const [selection, setSelection] = useState(previousSelection);
-  const [projectFilter, setProjectFilter] = useState('all');
+  const [projectFilter, setProjectFilter] = useState('active');
   const [pendingCreation, setPendingCreation] = useState(() => {
     const record = readLocal(createRequestKey);
     return record?.body ? record : null;
@@ -1435,13 +1435,13 @@ function Workspace({ access }) {
     window.addEventListener('beforeunload', warnUnsaved);
     return () => window.removeEventListener('beforeunload', warnUnsaved);
   }, [unsavedProjects]);
-  useEffect(() => { if (selection) remember(selectedProjectKey, selection); }, [selection]);
 
   function displayCreated(added, version) {
     listSequence.current += 1;
     rememberTitles([added]);
     setProjects((existing) => [added, ...(existing ?? []).filter((item) => item.id !== added.id)]);
     if (version !== viewSequence.current) return;
+    setProjectFilter('active');
     setFocusProject(added.id);
     setSelection(added.id);
     setCreating(false);
@@ -1477,6 +1477,10 @@ function Workspace({ access }) {
   const startingProject = initial || creating;
   const createAllowed = !access || modelReady === true;
   const visibleProjects = projects?.filter(({ archived_at: archived }) => projectFilter === 'all' || Boolean(archived) === (projectFilter === 'archived'));
+  const visibleSelection = visibleProjects?.find(({ id }) => id === selection)?.id ?? visibleProjects?.[0]?.id;
+  useEffect(() => {
+    if (visibleSelection && !creating) remember(selectedProjectKey, visibleSelection);
+  }, [visibleSelection, creating]);
   const retainedTitle = pendingCreation?.body.title ?? draftName;
   return <div className="app">
     <header className="masthead">
@@ -1494,11 +1498,10 @@ function Workspace({ access }) {
       {initial && createAllowed && <p>创建后，项目会出现在这里。</p>}
       {projects && !initial && <label className="project-filter" htmlFor="project-filter">项目范围
         <select id="project-filter" value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
-          <option value="all">全部</option><option value="active">进行中</option><option value="archived">已归档</option>
+          <option value="active">进行中</option><option value="archived">已归档</option><option value="all">全部</option>
         </select>
       </label>}
-      {projects && <nav aria-label="项目列表">{visibleProjects.map((item) => <button key={item.id} aria-current={selection === item.id && !creating ? 'page' : undefined} onClick={() => selectProject(item.id)}>{item.title}{item.archived_at && <small>已归档</small>}</button>)}</nav>}
-      {projectFilter === 'archived' && visibleProjects?.length === 0 && <p>暂无归档项目。<button type="button" className="secondary" onClick={() => setProjectFilter('active')}>查看进行中的项目</button></p>}
+      {projects && <nav aria-label="项目列表">{visibleProjects.map((item) => <button key={item.id} aria-current={visibleSelection === item.id && !creating ? 'page' : undefined} onClick={() => selectProject(item.id)}>{item.title}{item.archived_at && <small>已归档</small>}</button>)}</nav>}
     </aside>
     <main className="workbench">
       {unavailable ? <div className="empty">
@@ -1522,10 +1525,16 @@ function Workspace({ access }) {
                 : <><p>添加 DeepSeek API Key，检测连接后选择一个可用模型并设为默认。</p>
                   <button type="button" onClick={() => modelSettings.current?.open()}>配置 API Key 和模型</button></>}
             </section>}
-            {(createAllowed || pendingCreation) && <ProjectStart initial={initial} create={create} check={checkCreate} close={creating && !initial ? () => selectProject(selection) : null} workspaceEpoch={workspaceEpoch}
+            {(createAllowed || pendingCreation) && <ProjectStart initial={initial} create={create} check={checkCreate} close={creating && !initial ? () => selectProject(visibleSelection) : null} workspaceEpoch={workspaceEpoch}
               pending={pendingCreation} setPending={setPendingCreation} draftName={draftName} saveDraftName={saveDraftName} clearCreatedName={clearCreatedName} createAllowed={createAllowed} />}
           </>
-            : selection ? <ProjectWorkbench key={selection} id={selection} focusComposer={focusProject === selection} refreshProjects={refreshProjects} workspaceEpoch={workspaceEpoch} unsavedProjects={unsavedProjects} /> : null}
+            : visibleSelection ? <ProjectWorkbench key={visibleSelection} id={visibleSelection} focusComposer={focusProject === visibleSelection} refreshProjects={refreshProjects} workspaceEpoch={workspaceEpoch} unsavedProjects={unsavedProjects} />
+              : <section className="empty">
+                <h2>{projectFilter === 'archived' ? '没有已归档的项目' : '没有进行中的项目'}</h2>
+                <button className="secondary" type="button" onClick={() => setProjectFilter(projectFilter === 'archived' ? 'active' : 'archived')}>
+                  {projectFilter === 'archived' ? '查看进行中的项目' : '查看已归档的项目'}
+                </button>
+              </section>}
       {!unavailable && projects && <LocalDraftsFromUnavailableProjects projects={projects} />}
     </main>
   </div>;
