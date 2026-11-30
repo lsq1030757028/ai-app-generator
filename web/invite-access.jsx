@@ -1,12 +1,15 @@
-import React, { useEffect, useState } from 'react';
-import { Examples } from './examples.jsx';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Examples, readExampleRoute } from './examples.jsx';
 
 export function InviteAccess({ api, renderWorkspace }) {
   const [access, setAccess] = useState(null);
   const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  const [showExamples, setShowExamples] = useState(() => window.location.hash === '#examples');
+  const [exampleRoute, setExampleRoute] = useState(() => readExampleRoute(window.location.hash));
+  const showExamples = exampleRoute !== null;
+  const signedIn = Boolean(access && (!access.required || access.workspace));
+  const returnFocus = useRef(null);
 
   async function load() {
     setChecking(true);
@@ -19,15 +22,24 @@ export function InviteAccess({ api, renderWorkspace }) {
   useEffect(() => { void load(); }, []);
   useEffect(() => {
     function navigate(event) {
-      const open = window.location.hash === '#examples';
-      setShowExamples(open);
-      if (!open && new URL(event.oldURL).hash === '#examples') {
-        requestAnimationFrame(() => document.querySelector('[data-examples-entry]')?.focus());
+      const route = readExampleRoute(window.location.hash);
+      if (route) returnFocus.current = null;
+      else if (readExampleRoute(new URL(event.oldURL).hash)) {
+        returnFocus.current = window.location.hash === '#invite-code' ? '#invite-code' : '[data-examples-entry]';
       }
+      setExampleRoute(route);
     }
     window.addEventListener('hashchange', navigate);
     return () => window.removeEventListener('hashchange', navigate);
   }, []);
+  useLayoutEffect(() => {
+    if (showExamples || !returnFocus.current) return;
+    const target = document.querySelector(returnFocus.current);
+    if (target) {
+      target.focus();
+      returnFocus.current = null;
+    }
+  }, [showExamples, checking, signedIn]);
 
   async function login(event) {
     event.preventDefault();
@@ -39,6 +51,7 @@ export function InviteAccess({ api, renderWorkspace }) {
     field.value = '';
     try {
       await api('/access', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+      if (window.location.hash === '#invite-code') window.history.replaceState(null, '', '#workbench');
       window.location.reload();
     } catch (error) {
       setNotice(error.status === 401 ? '邀请码无效，请核对后重试。'
@@ -60,7 +73,6 @@ export function InviteAccess({ api, renderWorkspace }) {
     }
   }
 
-  const signedIn = Boolean(access && (!access.required || access.workspace));
   return <>
     <div id="workbench" hidden={showExamples}>
       {signedIn ? renderWorkspace(access.workspace, access.required && { logout, busy, notice }) : <main className="invite-page">
@@ -80,6 +92,6 @@ export function InviteAccess({ api, renderWorkspace }) {
         </section>
       </main>}
     </div>
-    {showExamples && <Examples api={api} signedIn={signedIn} />}
+    {showExamples && <Examples api={api} signedIn={signedIn} selectedId={exampleRoute.id} />}
   </>;
 }

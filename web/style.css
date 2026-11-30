@@ -57,7 +57,7 @@ button, .preview-actions a, .examples-link {
 }
 button:not(:disabled):hover { background: var(--accent-hover); }
 button:disabled { background: var(--quiet); border-color: var(--line); color: var(--quiet-ink); }
-.secondary, .preview-actions a, .examples-link { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+.secondary, .preview-actions a { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
 .secondary:not(:disabled):hover, .preview-actions a:hover { background: var(--surface); border-color: var(--accent); }
 :where(button, input, textarea, select, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
@@ -149,23 +149,11 @@ button:disabled { background: var(--quiet); border-color: var(--line); color: va
 .invite-card form button { justify-self: start; margin-top: .3rem; }
 .invite-card .error { margin: .85rem 0 0; }
 .examples-link { display: inline-flex; align-items: center; white-space: nowrap; }
+.example-generate:hover { background: var(--accent-hover); }
 .invite-examples { margin-top: 1.2rem; padding-top: 1rem; border-top: 1px solid var(--line); display: flex; align-items: center; flex-wrap: wrap; gap: .55rem .8rem; }
 .invite-examples p { color: var(--muted); font-size: .87rem; margin: 0; }
 .empty .examples-link { margin-inline-start: .6rem; margin-block-start: .45rem; }
-.examples-page { width: min(100%, 69rem); margin-inline: auto; padding: clamp(1rem, 4vw, 3rem); }
-.examples-header { display: flex; align-items: start; gap: .75rem; margin-bottom: 1.35rem; }
-.examples-header .mark { flex: none; }
-.examples-header h1 { margin: 0; font-size: clamp(1.4rem, 3.2vw, 2rem); line-height: 1.2; }
-.examples-header p, .examples-preview > p { color: var(--muted); margin: .3rem 0 0; }
-.examples-header .examples-link { margin-inline-start: auto; }
-.examples-layout { display: grid; grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr); gap: 1rem; align-items: start; }
-.examples-list { display: grid; gap: .5rem; }
-.examples-list button { width: 100%; text-align: start; background: var(--surface); }
-.examples-list button[aria-pressed='true'] { background: var(--accent-soft); border-color: var(--accent); }
-.examples-preview, .examples-feedback { grid-area: auto; }
-.examples-preview h2 { margin: 0; font-size: 1.16rem; }
-.examples-preview iframe { display: block; width: 100%; height: min(68vh, 620px); min-height: 25rem; margin-top: 1rem; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); }
-.examples-status { color: var(--muted); }
+.example-description { margin: 0; color: var(--muted); }
 .delivery-overview {
   grid-area: delivery;
   align-self: end;
@@ -418,18 +406,12 @@ button:disabled { background: var(--quiet); border-color: var(--line); color: va
   .start-intro h2 { font-size: 1.95rem; }
   .preview iframe, .preview-empty { min-height: 300px; }
   .model-key-form { grid-template-columns: minmax(0, 1fr); }
-  .examples-layout { grid-template-columns: minmax(0, 1fr); }
-  .examples-list { display: flex; flex-wrap: wrap; }
-  .examples-list button { width: auto; }
-  .examples-header { flex-wrap: wrap; }
-  .examples-header .examples-link { margin-inline-start: 0; }
-  .examples-preview { padding: .8rem; }
-  .examples-preview iframe { min-height: 21rem; }
 }
 @media (max-width: 480px) {
   .masthead .local-status { display: none; }
   .model-settings-trigger { margin-inline-start: auto; }
   .masthead { gap: .4rem; }
   .masthead .examples-link, .masthead button { padding-inline: .45rem; font-size: .82rem; }
+  #examples .masthead .examples-link { margin-inline-start: auto; }
 }
 @media (prefers-reduced-motion: reduce) { .run-phase-marker[role='progressbar'] { animation: none; } }

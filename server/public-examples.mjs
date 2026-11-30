@@ -1,45 +1,31 @@
 import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildSync } from 'esbuild';
-import { compileAppSpec } from './runner/appspec/compiler.mjs';
-import { entrypoint } from './runner/contracts.mjs';
+import { pptxOutputTag } from './runner/preview-policy.mjs';
 
 const examples = [
   {
-    id: 'temperature',
-    title: '温度换算',
-    description: '输入摄氏温度，换算成华氏温度。试试 37 °C。',
-    spec: {
-      schemaVersion: 1, catalogVersion: 'core@1', title: '摄氏转华氏',
-      state: [{ id: 'celsius', initial: '' }, { id: 'result', initial: '' }],
-      view: [
-        { id: 'input', kind: 'number-input', label: '摄氏温度', state: 'celsius' },
-        { id: 'convert', kind: 'button', label: '换算', action: 'calculate' },
-        { id: 'output', kind: 'result', state: 'result', testId: 'temperature-output' },
-      ],
-      actions: [{ id: 'calculate', kind: 'linear-number', input: 'celsius', output: 'result',
-        factor: 1.8, offset: 32, digits: 2, minimum: -273.15, unit: ' °F', invalidText: '请输入不低于绝对零度的温度。' }],
-      bindings: [{ rule: 'temperature.conversion', target: 'calculate' }],
-    },
-    required: [{ rule: 'temperature.conversion', capability: 'linear-number' }],
+    id: 'ledger',
+    title: '家庭记账本',
+    description: '录入日常收支，按月查看结余和支出分类。',
+    request: '做一个家庭记账本。录入收入和支出，按月份和分类筛选，查看各月收支、结余和分类占比。账目可以编辑和删除。',
+    checks: ['同月收入和支出汇总', '按月份与分类筛选', '编辑和删除账目'],
   },
   {
-    id: 'checklist',
-    title: '活动准备清单',
-    description: '勾选或取消勾选准备事项，剩余数量会实时更新。',
-    spec: {
-      schemaVersion: 1, catalogVersion: 'core@1', title: '活动准备清单',
-      state: [{ id: 'venue', initial: false }, { id: 'guests', initial: false }, { id: 'materials', initial: false }],
-      view: [
-        { id: 'venue-item', kind: 'checkbox', label: '确认活动场地', state: 'venue' },
-        { id: 'guests-item', kind: 'checkbox', label: '发送参与通知', state: 'guests' },
-        { id: 'materials-item', kind: 'checkbox', label: '准备现场物料', state: 'materials' },
-        { id: 'remaining-output', kind: 'count-result', action: 'remaining', testId: 'remaining-count' },
-      ],
-      actions: [{ id: 'remaining', kind: 'count-boolean', states: ['venue', 'guests', 'materials'], match: false, suffix: ' 项待完成' }],
-      bindings: [{ rule: 'checklist.remaining', target: 'remaining' }],
-    },
-    required: [{ rule: 'checklist.remaining', capability: 'count-boolean' }],
+    id: 'nutrition',
+    title: '健身每日摄入营养生成器',
+    description: '输入身高和体重，查看示例工具计算的每日热量和营养素。',
+    request: '做一个健身营养计算网页。输入身高和体重，按公式计算每日热量、蛋白质、碳水和脂肪，并显示结果。',
+    checks: ['校验身高和体重的输入', '根据输入重新计算', '展示热量和三类营养素结果'],
+  },
+  {
+    id: 'ppt',
+    title: 'PPT 制作工具',
+    description: '填写演示标题和逐页大纲，预览演示文稿，再下载 PPTX。',
+    request: '做一个轻量 PPT 制作工具。输入演示标题和逐页大纲，预览生成内容；允许追加一页或调整内容，并导出 PPTX 文件。',
+    checks: ['生成并编辑逐页内容', '更新后核对预览', '下载可打开的 PPTX'],
+    export: { fileName: 'presentation.pptx', trigger: '导出 PPTX' },
   },
 ];
 
@@ -48,28 +34,32 @@ const examplesByTicket = new Map(examples.map((example) => [ticketFor(example.id
 const artifacts = new Map();
 
 export function listPublicExamples(previewOrigin) {
-  return examples.map(({ id, title, description }) => ({
-    id, title, description, url: new URL('/p/' + ticketFor(id) + '/index.html', previewOrigin).href,
-  }));
+  return examples.map(({ id, title, description, request, checks, export: delivery }) => {
+    const ticket = ticketFor(id);
+    return {
+      id, title, description, request, checks, versionLabel: '版本 1 · 公开示例',
+      url: new URL('/p/' + ticket + '/index.html', previewOrigin).href,
+      ...(delivery ? { downloadName: delivery.fileName, readinessToken: ticket } : {}),
+    };
+  });
 }
 
 export function publicExampleArtifact(ticket) {
   const example = examplesByTicket.get(ticket);
   if (!example) return undefined;
   if (!artifacts.has(ticket)) {
-    const compiled = compileAppSpec(example.spec, example.required);
-    if (compiled.status !== 'compiled' || Object.keys(compiled.files).length !== 1) {
-      throw new Error('Public example spec must compile to one entry point');
-    }
-    const bundle = buildSync({
-      stdin: { contents: compiled.files[entrypoint], loader: 'tsx', resolveDir: fileURLToPath(new URL('../', import.meta.url)) },
+    // Build the fixed public source tree. A request never supplies source or module paths.
+    const exampleRoot = fileURLToPath(new URL('./public-example-sources/' + example.id + '/', import.meta.url));
+    const result = buildSync({
+      absWorkingDir: exampleRoot, entryPoints: ['src/main.tsx'], outfile: 'app.js',
       bundle: true, write: false, minify: true, format: 'iife', platform: 'browser', jsx: 'automatic',
-    }).outputFiles[0].text;
-    const artifact = {
-      'index.html': '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>示例应用</title><link rel="stylesheet" href="app.css"><script defer src="app.js"></script></head><body><div id="root"></div></body></html>',
-      'app.js': bundle,
-      'app.css': 'body{margin:0;padding:1rem;color:#212238;background:#fafaff;font:16px/1.55 system-ui,sans-serif}main{max-width:38rem;margin:auto}h1{margin-top:0}label{display:block;margin:.65rem 0}input,button{font:inherit}input[type=number]{display:block;width:min(14rem,100%);margin:.3rem 0 .7rem;padding:.5rem;border:1px solid #8878ad;border-radius:.45rem}input[type=checkbox]{margin-right:.55rem;accent-color:#5e40ba}button{border:0;border-radius:.45rem;padding:.5rem .9rem;background:#5e40ba;color:white;cursor:pointer}[aria-live]{display:block;margin-top:.65rem;font-weight:700}',
-    };
+    });
+    const artifact = Object.fromEntries(result.outputFiles.map((file) => [basename(file.path), file.text]));
+    const styles = artifact['app.css'] ? '<link rel="stylesheet" href="app.css">' : '';
+    const pptx = example.export ? pptxOutputTag(example.export) : '';
+    artifact['index.html'] = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1"><title>示例应用</title>' +
+      pptx + styles + '<script defer src="app.js"></script></head><body><div id="root"></div></body></html>';
     artifacts.set(ticket, { artifact, readinessToken: ticket });
   }
   return artifacts.get(ticket);

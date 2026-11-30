@@ -4,6 +4,7 @@ import { approvePptxDownload, defaultFrameSandbox } from '../server/runner/previ
 import { ModelSettings } from './model-settings.jsx';
 import { InviteAccess } from './invite-access.jsx';
 import { ComposerField, RunProgress, SpecDraft, runPaused, runProgressLabel } from './run-experience.jsx';
+import { PreviewHeading, ProjectTitle, WorkbenchMasthead } from './workbench-layout.jsx';
 import './style.css';
 
 const selectedProjectKey = 'creation-workspace-project';
@@ -604,7 +605,7 @@ function Preview({ versions, revision, setRevision, project, building }) {
   if (preview?.timedOut && !preview.error && preview.startupSignal === 'workbench-preview-loading-unconfirmed') previewFeedback = '应用仍显示加载提示。可以继续使用预览中可用的控件。';
   if (preview?.error && preview.confirmed) previewFeedback = '预览发生错误。当前页面仍保留，必要时可以重新加载。';
   return <section className="preview" aria-labelledby="preview-heading">
-    <div className="preview-bar"><h3 id="preview-heading">应用预览</h3>{versions.length > 0 && <select aria-label="正在查看的应用版本" value={revision ?? ''} onChange={(event) => setRevision(event.target.value)}>{!revision && <option value="" disabled>选择版本</option>}{versions.map((item) => <option key={item.id} value={item.id}>版本 {item.label}{item.id === project.head_version_id ? ' · 当前' : ' · 历史'}</option>)}</select>}</div>
+    <PreviewHeading id="preview-heading">{versions.length > 0 && <select aria-label="正在查看的应用版本" value={revision ?? ''} onChange={(event) => setRevision(event.target.value)}>{!revision && <option value="" disabled>选择版本</option>}{versions.map((item) => <option key={item.id} value={item.id}>版本 {item.label}{item.id === project.head_version_id ? ' · 当前' : ' · 历史'}</option>)}</select>}</PreviewHeading>
     {!archived && chosen && <p className="preview-version">正在查看版本 {chosen.label}{chosen.id === project.head_version_id ? '（当前）' : '（历史）'}</p>}
     {!archived && preview?.ticket ? <iframe key={key} ref={frame} title="生成应用" src={preview.ticket.url}
       sandbox={defaultFrameSandbox} referrerPolicy="no-referrer"
@@ -1302,11 +1303,10 @@ function ProjectWorkbench({ id, focusComposer, listedArchived, refreshProjects, 
     {loadFailed && <RetainedProjectContent drafts={drafts} pending={pending} />}
   </div>;
   return <>
-    <div className="project-header">
-      <div className="project-identity"><h2>{project.title}</h2>{archived && <p className="project-archive-status">已归档</p>}</div>
+    <ProjectTitle title={project.title} archived={archived}>
       <button className="secondary" type="button" disabled={running || Boolean(sending) || Boolean(pending) || runDetailsUnavailable}
         onClick={() => archived ? toggleArchive() : setConfirmArchive(true)}>{archived ? '恢复项目' : '归档项目'}</button>
-    </div>
+    </ProjectTitle>
     {confirmArchive && <div className="run-card" role="group" aria-label="确认归档项目">
       <p>归档后，项目会移出进行中列表。版本和已保存的记录会保留，可在「已归档」中恢复。</p>
       <div className="form-actions"><button type="button" onClick={() => toggleArchive()}>确认归档</button>
@@ -1538,14 +1538,13 @@ function Workspace({ access }) {
   }, [visibleSelection, creating]);
   const retainedTitle = pendingCreation?.body.title ?? draftName;
   return <div className="app">
-    <header className="masthead">
-      <div className="mark" aria-hidden="true">✦</div><h1>AI 应用生成器</h1><span className="local-status">本机运行</span>
+    <WorkbenchMasthead status="本机运行">
       <a className="secondary examples-link" href="#examples" data-examples-entry>体验案例</a>
       <ModelSettings key={workspaceEpoch} workspaceEpoch={workspaceEpoch} api={api} ref={modelSettings}
         onProjectReadiness={access ? setModelReady : undefined} />
       {access && <button type="button" className="secondary" onClick={access.logout} disabled={access.busy}>退出工作台</button>}
       {access?.notice && <span className="error" role="alert">{access.notice}</span>}
-    </header>
+    </WorkbenchMasthead>
     <aside className="sidebar">
       <div className="sidebar-heading">
         <h2>项目</h2>

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { chromium } from 'playwright';
+import JSZip from 'jszip';
 import { hashInvite } from '../server/invite-access.mjs';
 
 const localOrigin = 'http://127.0.0.1:5478';
@@ -42,7 +43,8 @@ try {
   const anonymousCatalog = await fetch(endpoint('/examples'));
   assert.equal(anonymousCatalog.headers.has('set-cookie'), false);
   const { examples } = await anonymousCatalog.json();
-  assert.deepEqual(examples.map(({ id }) => id), ['temperature', 'checklist']);
+  assert.deepEqual(examples.map(({ id }) => id), ['ledger', 'nutrition', 'ppt']);
+  assert.ok(examples.every(({ request, versionLabel, checks }) => request && versionLabel && checks.length > 1));
   assert.equal((await fetch(endpoint('/projects'))).status, 401);
   assert.equal((await fetch(endpoint('/model-settings'))).status, 401);
   for (const { url } of examples) {
@@ -59,25 +61,44 @@ try {
   const company = await browser.newContext();
   const page = await company.newPage();
   await page.goto(origin + '/#examples');
-  await page.getByRole('heading', { name: '体验案例', exact: true }).waitFor();
+  await page.getByRole('main', { name: '公开案例', exact: true }).waitFor();
+  const caseNav = page.getByRole('navigation', { name: '示例项目列表' });
   await page.getByRole('link', { name: '返回登录' }).waitFor();
-  const converter = page.frameLocator('iframe[title="温度换算案例预览"]');
-  const temperature = converter.getByRole('spinbutton', { name: '摄氏温度' });
-  await temperature.pressSequentially('37');
-  assert.equal(await temperature.inputValue(), '37');
-  await converter.getByRole('button', { name: '换算' }).click();
-  await converter.getByTestId('temperature-output').filter({ hasText: '98.60 °F' }).waitFor();
-  await page.getByRole('button', { name: '活动准备清单', exact: true }).click();
-  const checklist = page.frameLocator('iframe[title="活动准备清单案例预览"]');
-  const venue = checklist.getByRole('checkbox', { name: '确认活动场地' });
-  await checklist.getByText('3 项待完成', { exact: true }).waitFor();
-  await venue.check();
-  await checklist.getByText('2 项待完成', { exact: true }).waitFor();
-  await venue.uncheck();
-  await checklist.getByText('3 项待完成', { exact: true }).waitFor();
+  await page.getByRole('heading', { name: '需求与生成', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '应用预览', exact: true }).waitFor();
+  assert.equal(await page.getByRole('textbox', { name: '应用需求' }).getAttribute('readonly'), '');
+  const ledger = page.frameLocator('iframe[title="家庭记账本案例预览"]');
+  await ledger.locator('input[name="date"]').fill('2026-11-10');
+  await ledger.locator('select[name="kind"]').selectOption('支出');
+  await ledger.locator('select[name="category"]').selectOption('餐饮');
+  await ledger.locator('input[name="amount"]').pressSequentially('200');
+  await ledger.locator('input[name="note"]').pressSequentially('Demo grocery');
+  await ledger.getByRole('button', { name: '添加账目' }).click();
+  await ledger.getByText('Demo grocery', { exact: true }).waitFor();
+  await ledger.getByTestId('monthly-balance').filter({ hasText: /200\.00/u }).waitFor();
+  await caseNav.getByRole('button', { name: '健身每日摄入营养生成器', exact: true }).click();
+  const nutrition = page.frameLocator('iframe[title="健身每日摄入营养生成器案例预览"]');
+  await nutrition.getByLabel('身高（厘米）', { exact: true }).fill('175');
+  await nutrition.getByLabel('体重（公斤）', { exact: true }).fill('70');
+  await nutrition.getByRole('button', { name: /计算/u }).click();
+  await nutrition.getByText('每日目标热量', { exact: true }).waitFor();
+  await nutrition.getByText(/2,?310/u).first().waitFor();
+  await page.goto(origin + '/#examples/ppt');
+  const ppt = page.frameLocator('iframe[title="PPT 制作工具案例预览"]');
+  await ppt.getByLabel('演示标题').fill('产品体验');
+  await ppt.getByLabel('幻灯片大纲').fill('目标 | 验证业务闭环\n行动 | 发布三个样例');
+  await ppt.getByRole('button', { name: '生成幻灯片' }).click();
+  await ppt.getByText('验证业务闭环', { exact: true }).waitFor();
+  await ppt.getByRole('button', { name: '导出 PPTX' }).click();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载 PPTX', exact: true }).click();
+  const exported = await download;
+  assert.equal(exported.suggestedFilename(), 'presentation.pptx');
+  const archive = await JSZip.loadAsync(await readFile(await exported.path()));
+  assert.match(await archive.file('ppt/slides/slide1.xml').async('string'), /验证业务闭环/u);
   assert.deepEqual(await company.cookies(), []);
 
-  await page.getByRole('link', { name: '返回登录' }).click();
+  await page.getByRole('link', { name: '去登录', exact: true }).click();
   await page.getByLabel('邀请码', { exact: true }).fill(recruiter);
   await page.getByRole('button', { name: '进入工作台' }).click();
   await page.getByRole('button', { name: '退出工作台' }).waitFor();
@@ -115,7 +136,7 @@ try {
   assert.notEqual(newCompanyWorkspace, reviewerWorkspace);
   assert.notEqual(newCompanyWorkspace, companyAccess.workspace);
   await company.request.delete(endpoint('/access'), { headers: { Origin: origin } });
-  console.log('PASS anonymous sample interactions, preview isolation, recruiting invite, existing invites and model gate');
+  console.log('PASS native anonymous workbench, ledger, nutrition, valid PPTX download, existing and recruiting invites, and model gate');
 } finally {
   await browser?.close();
   await Promise.all(services.map(async (child) => {
