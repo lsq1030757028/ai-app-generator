@@ -138,14 +138,43 @@ try {
   const projectList = judgePage.getByRole('navigation', { name: '项目列表' });
   const filter = judgePage.getByLabel('项目范围');
   assert.equal(await filter.inputValue(), 'active');
-  for (const title of ['Judge project', 'Original receipt']) {
-    await projectList.getByRole('button', { name: title, exact: true }).click();
+  await projectList.getByRole('button', { name: 'Judge project', exact: true }).click();
+  let releaseArchive;
+  let receivedArchive;
+  const holdArchive = new Promise((resolve) => { releaseArchive = resolve; });
+  const committedArchive = new Promise((resolve) => { receivedArchive = resolve; });
+  await judgePage.route('**/archive', async (route) => {
+    const response = await route.fetch();
+    receivedArchive(response.status());
+    await holdArchive;
+    await route.fulfill({ response });
+  });
+  try {
     await judgePage.getByRole('button', { name: '归档项目', exact: true }).click();
     await judgePage.getByRole('button', { name: '确认归档', exact: true }).click();
-    await projectList.getByRole('button', { name: title, exact: true }).waitFor({ state: 'hidden' });
-  }
+    assert.equal(await committedArchive, 200);
+    await filter.selectOption('archived');
+  } finally { releaseArchive(); }
+  await projectList.getByRole('button', { name: /Judge project/ }).waitFor();
+  await judgePage.unroute('**/archive');
+  await filter.selectOption('active');
+  await projectList.getByRole('button', { name: 'Original receipt', exact: true }).click();
+  await judgePage.getByRole('textbox', { name: '应用需求' }).fill('请归档整个项目。');
+  const runResponse = judgePage.waitForResponse((response) => /\/runs$/.test(response.url()) && response.request().method() === 'POST');
+  await judgePage.getByRole('button', { name: '生成应用', exact: true }).click();
+  const { id: archiveRun } = await (await runResponse).json();
+  const work = openRepository(data);
+  try {
+    const job = work.claim();
+    assert.equal(job.id, archiveRun);
+    work.finishWithoutVersion(job.id, job.lease_epoch, { status: 'lifecycle', command: 'archive' });
+  } finally { work.close(); }
+  await projectList.getByRole('button', { name: 'Original receipt', exact: true }).waitFor({ state: 'hidden' });
   await judgePage.getByRole('heading', { name: '没有进行中的项目' }).waitFor();
   await judgePage.getByRole('button', { name: '查看已归档的项目' }).click();
+  await projectList.getByRole('button', { name: /Original receipt/ }).click();
+  await judgePage.waitForFunction(() => [...document.querySelectorAll('button')].some((button) =>
+    button.textContent === '恢复项目' && !button.disabled));
   await projectList.getByRole('button', { name: /Judge project/ }).click();
   await judgePage.getByRole('button', { name: '恢复项目', exact: true }).click();
   await projectList.getByRole('button', { name: /Judge project/ }).waitFor({ state: 'hidden' });

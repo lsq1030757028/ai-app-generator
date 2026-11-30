@@ -613,7 +613,7 @@ function Preview({ versions, revision, setRevision, project, building }) {
   </section>;
 }
 
-function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, unsavedProjects }) {
+function ProjectWorkbench({ id, focusComposer, listedArchived, refreshProjects, workspaceEpoch, unsavedProjects }) {
   const stash = projectDraftKey(id);
   const [project, setProject] = useState(null);
   const [versions, setVersions] = useState([]);
@@ -656,6 +656,12 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
   const lastStage = run?.events?.findLast(({ kind }) => eventLabels[kind]);
   const awaiting = run?.status === 'waiting_for_user' && Boolean(run.questionId);
   const archived = Boolean(project?.archived_at);
+  const observedProjectId = project?.id;
+  useEffect(() => {
+    if (observedProjectId && listedArchived !== archived && !pending) {
+      refreshProjects().catch(() => setMessage('项目已更新，暂时无法刷新项目列表。'));
+    }
+  }, [observedProjectId, listedArchived, archived, pending, refreshProjects]);
   const draftKey = awaiting ? `answer:${runId}:${run.questionId}` : 'instruction';
   const input = drafts[draftKey] ?? '';
   const questionEvent = awaiting && run?.projectId === id ? run.events?.findLast(({ kind, payload }) =>
@@ -775,23 +781,27 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
     });
   }
 
-  function retainPending(value, expected = pending) {
+  function retainPending(value, expected = pending, allowDetached = false) {
     const key = `${stash}:pending`;
     return lockRequestSlot(key, () => {
-      if (!mounted.current) return false;
+      if (!mounted.current && !allowDetached) return false;
       const saved = readLocal(key);
       const identity = (operation) => operation?.token ?? operation?.body?.requestId;
       if (identity(saved) !== identity(expected)) {
-        setPending(saved);
-        setCanReplay(false);
+        if (mounted.current) {
+          setPending(saved);
+          setCanReplay(false);
+        }
         return false;
       }
       if (!remember(key, value)) {
-        setSaveFailed(true);
+        if (mounted.current) setSaveFailed(true);
         return false;
       }
-      setPending(value);
-      setCanReplay(false);
+      if (mounted.current) {
+        setPending(value);
+        setCanReplay(false);
+      }
       return true;
     });
   }
@@ -1124,7 +1134,15 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
         } else await retainPending(null, operation);
         return;
       }
-      if (await load() && await retainPending(null, operation)) effect(result);
+      if (kind === 'lifecycle') {
+        if (result.id !== id) throw new Error('项目状态回执与原请求不匹配');
+        try {
+          if (mounted.current) await load();
+        } finally {
+          await retainPending(null, operation, true);
+          effect(result);
+        }
+      } else if (await load() && await retainPending(null, operation)) effect(result);
     } catch (error) {
       if (accepted) {
         setConnectedIssue(true);
@@ -1477,7 +1495,8 @@ function Workspace({ access }) {
   const startingProject = initial || creating;
   const createAllowed = !access || modelReady === true;
   const visibleProjects = projects?.filter(({ archived_at: archived }) => projectFilter === 'all' || Boolean(archived) === (projectFilter === 'archived'));
-  const visibleSelection = visibleProjects?.find(({ id }) => id === selection)?.id ?? visibleProjects?.[0]?.id;
+  const visibleProject = visibleProjects?.find(({ id }) => id === selection) ?? visibleProjects?.[0];
+  const visibleSelection = visibleProject?.id;
   useEffect(() => {
     if (visibleSelection && !creating) remember(selectedProjectKey, visibleSelection);
   }, [visibleSelection, creating]);
@@ -1528,7 +1547,8 @@ function Workspace({ access }) {
             {(createAllowed || pendingCreation) && <ProjectStart initial={initial} create={create} check={checkCreate} close={creating && !initial ? () => selectProject(visibleSelection) : null} workspaceEpoch={workspaceEpoch}
               pending={pendingCreation} setPending={setPendingCreation} draftName={draftName} saveDraftName={saveDraftName} clearCreatedName={clearCreatedName} createAllowed={createAllowed} />}
           </>
-            : visibleSelection ? <ProjectWorkbench key={visibleSelection} id={visibleSelection} focusComposer={focusProject === visibleSelection} refreshProjects={refreshProjects} workspaceEpoch={workspaceEpoch} unsavedProjects={unsavedProjects} />
+            : visibleSelection ? <ProjectWorkbench key={visibleSelection} id={visibleSelection} focusComposer={focusProject === visibleSelection}
+              listedArchived={Boolean(visibleProject.archived_at)} refreshProjects={refreshProjects} workspaceEpoch={workspaceEpoch} unsavedProjects={unsavedProjects} />
               : <section className="empty">
                 <h2>{projectFilter === 'archived' ? '没有已归档的项目' : '没有进行中的项目'}</h2>
                 <button className="secondary" type="button" onClick={() => setProjectFilter(projectFilter === 'archived' ? 'active' : 'archived')}>
