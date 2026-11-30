@@ -23,11 +23,11 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       interrupted.abort();
     }
   }, 2500);
-  const fail = (reason) => {
+  const fail = (reason, code) => {
     if (resourceLimit.test(reason)) {
       repository.event(job.id, epoch, 'run.execution_stopped', { category: 'resource_limit' });
-      repository.fail(job.id, epoch, unfinished);
-    } else repository.fail(job.id, epoch, reason);
+      repository.fail(job.id, epoch, unfinished, code ?? 'resource_limit');
+    } else repository.fail(job.id, epoch, reason, code);
   };
   try {
     const baseline = repository.baseline(job);
@@ -89,11 +89,11 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       repository.commit(job.id, epoch, result);
     } else if (result.status === 'source_unverified') {
       if (!repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit, { verificationGrowthOnly: true })) {
-        repository.fail(job.id, epoch, unfinished);
+        repository.fail(job.id, epoch, unfinished, result.code ?? 'verification_failed');
       }
     } else if (result.status === 'inspected' || result.status === 'lifecycle') {
       repository.finishWithoutVersion(job.id, epoch, result);
-    } else fail(result.reason);
+    } else fail(result.reason, result.code);
   } catch (error) {
     if (!lifetime.aborted && !interrupted.signal.aborted) {
       try {
@@ -104,7 +104,7 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
         if (isIncompleteModelResponse(error)) {
           if (repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit, { incompleteAfterModelCalls: job.used_model_calls })) return;
           repository.event(job.id, epoch, 'run.execution_stopped', { category: 'model_incomplete' });
-          repository.fail(job.id, epoch, '生成遇到中断。你的需求和已有版本仍保留，可以查看过程记录后继续调整。');
+          repository.fail(job.id, epoch, '模型响应在生成过程中中断。已保留原需求和当前可用版本。', 'model_incomplete');
           return;
         }
         if ((error instanceof MaxTurnsExceededError || signal.aborted) &&
@@ -112,7 +112,9 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
         const reason = signal.aborted ? 'Run exceeded its time budget' : typeof error.status === 'number'
           ? '模型服务请求失败。请在模型设置中检测 Key 后重试。'
           : String(error.message).replace(/\bsk-[\w-]{6,}/gu, '[redacted]').slice(0, 280);
-        fail(reason);
+        const code = error instanceof ModelCallCapacityError ? 'resource_limit' : signal.aborted ? 'timeout'
+          : error instanceof MaxTurnsExceededError ? 'resource_limit' : typeof error.status === 'number' ? 'model_request_failed' : undefined;
+        fail(reason, code);
       } catch (storageError) {
         if (storageError.statusCode !== 409) throw storageError;
       }

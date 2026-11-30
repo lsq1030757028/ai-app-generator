@@ -103,7 +103,28 @@ function failureReason(run) {
   return run?.events?.findLast(({ kind }) => kind === 'run.failed')?.payload.reason ?? '';
 }
 
+const knownFailures = {
+  runtime_unsupported: { title: '当前应用环境暂不支持这项需求' },
+  verification_limit: { title: '调整这一项后可以继续' },
+  model_incomplete: { title: '模型响应中断', detail: '本轮模型响应未正常完成。可以用保留的需求重试。' },
+  model_request_failed: { title: '模型服务请求失败', detail: '可以在模型设置中检测连接后重试。' },
+  resource_limit: { title: '本轮生成提前结束', detail: '工作台已保留需求和运行进展。' },
+  timeout: { title: '本轮运行超时', detail: '工作台已保留需求和运行进展。' },
+  build_failed: { title: '应用未能构建', detail: '生成了源码，但构建未通过。' },
+  verification_failed: { title: '应用未通过检查' },
+  source_unverified: { title: '本轮未确认可用版本' },
+};
+
+function failureCode(run) {
+  const adjustment = run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload.category;
+  return run?.events?.findLast(({ kind }) => kind === 'run.failed')?.payload.code ??
+    run?.events?.findLast(({ kind }) => kind === 'run.execution_stopped')?.payload.category ??
+    (adjustment === 'unsupported' ? 'runtime_unsupported' : adjustment === 'verification_limit' ? 'verification_limit' : undefined);
+}
+
 function failureTitle(run) {
+  const known = knownFailures[failureCode(run)];
+  if (known) return known.title;
   const reason = failureReason(run);
   const latestCheck = run?.events?.findLast(({ kind }) => ['build.completed', 'build.failed', 'verification.completed'].includes(kind));
   const adjustment = run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload;
@@ -276,6 +297,7 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
   const adjustment = status === 'failed' && run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload;
   const reason = status === 'failed' ? failureReason(run) : '';
   const adjustmentDetail = adjustment?.summary || (reason.startsWith(unsupportedFailurePrefix) ? reason.slice(unsupportedFailurePrefix.length) : '');
+  const failure = status === 'failed' ? knownFailures[failureCode(run)] : undefined;
 
   return <div className="run-card" data-run-status={paused ? 'paused' : status ?? 'idle'}>
     {run && <RunProgress run={run} delivered={Boolean(committedVersion)} connection={connection} />}
@@ -290,6 +312,7 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
       {showRecentCheck && <p>已通过 {recentCheck.results.filter(({ passed }) => passed).length}/{recentCheck.results.length} 项检查。可查看过程记录中的结果。</p>}
       {!connection && paused && <p>{status === 'queued' ? '任务进展已保留。服务恢复后会自动继续。' : '任务进展已保留。可以核对状态。'}</p>}
       {adjustmentDetail && <p>{adjustmentDetail}</p>}
+      {failure?.detail && <p>{failure.detail}</p>}
       {recovery && <p>{run.draft ? (run.draft.canContinue ? '可以打开草稿，也可以继续修复。' : '可以打开草稿查看本次结果。') :
         `${project.head_version_id ? '上一可用版本仍可查看。' : '当前还没有可用版本。'} 原需求已保留，编辑后可以发起一次新运行。`}</p>}
       {!run && <p>描述应用要给谁使用、需要完成什么，以及必须遵守的规则。</p>}
@@ -336,6 +359,7 @@ function BuiltDraft({ run, disabled, onContinue }) {
 function RunHistory({ run, label = '本次需求与过程记录' }) {
   if (!run?.instruction && !run?.events?.length) return null;
   return <details className="run-history"><summary>{label}</summary>
+    {run.status === 'failed' && <p className="saved-status">运行编号 <code>{run.id}</code>{failureCode(run) && <> · 失败分类 <code>{failureCode(run)}</code></>}</p>}
     {run.instruction && <p className="instruction">{run.instruction}</p>}
     <ol className="timeline">{run.events?.map(({ seq, kind, payload }) => {
       const title = kind === 'run.failed' ? failureTitle(run)
@@ -694,6 +718,8 @@ function ProjectWorkbench({ id, focusComposer, listedArchived, refreshProjects, 
   const canReleaseGenerationConflict = pending?.kind === 'generate' && generationConflict === (pending.token ?? pending.body.requestId);
   const maxLength = awaiting ? 3000 : 8000;
   const recovered = run?.status === 'failed' || run?.status === 'cancelled';
+  const needsScopeEdit = run?.status === 'failed' && ['runtime_unsupported', 'verification_limit'].includes(failureCode(run));
+  const unchangedScope = needsScopeEdit && input.trim() === run.instruction?.trim();
   const retryInspection = recovered && run.events?.find(({ kind }) => kind === 'run.queued')?.payload.mode === 'inspect';
   const overLimit = input.length > maxLength;
   const committed = run?.events?.findLast(({ kind }) => kind === 'version.committed')?.payload;
@@ -1191,6 +1217,7 @@ function ProjectWorkbench({ id, focusComposer, listedArchived, refreshProjects, 
     }
     const explicitInspection = !awaiting && event.nativeEvent.submitter?.value === 'inspect';
     const inspecting = explicitInspection || retryingInspection;
+    if (!inspecting && unchangedScope) return;
     const sourceBaseVersionId = explicitInspection ? revision : retryingInspection ? run.sourceBaseVersionId : baseRevision;
     if (!awaiting && !sourceBaseVersionId && project.head_version_id) {
       setMessage('草稿对应的版本暂时不可用。请选择修改基准后再提交。');
@@ -1312,8 +1339,9 @@ function ProjectWorkbench({ id, focusComposer, listedArchived, refreshProjects, 
           <p id="draft-status" className={`draft-status${overLimit ? ' error' : ''}`}>{input.length} / {maxLength} 字。 {overLimit && '内容超出上限，缩短后才能提交。 '}{savingDraft ? '正在保存草稿…' : saveFailed ? '草稿尚未保存。关闭或刷新标签页前，请先复制内容。' : input && '草稿已保存在此浏览器。'}</p>
           {pending?.kind === 'generate' && !sending && <p>可以继续编辑草稿。使用原请求重试时，仍会提交此前的内容。</p>}
           {message && <p className="error" role="alert">{message}</p>}
+          {unchangedScope && <p>请先调整当前不受支持的要求，再提交。</p>}
           <div className="form-actions">
-            {(!running || awaiting) && <button type="submit" disabled={Boolean(sending) || Boolean(pending) || overLimit || runDetailsUnavailable}>{sending ? '正在提交…' : reviewingDraft ? '发送调整要求' : awaiting ? '发送答复并继续' : recovered && !retryInspection ? '使用保留需求重新运行' : project.head_version_id || archived ? '发送指令' : '生成应用'}</button>}
+            {(!running || awaiting) && <button type="submit" disabled={Boolean(sending) || Boolean(pending) || overLimit || runDetailsUnavailable || unchangedScope}>{sending ? '正在提交…' : reviewingDraft ? '发送调整要求' : awaiting ? '发送答复并继续' : needsScopeEdit ? '提交调整后的需求' : recovered && !retryInspection ? '使用保留需求重新运行' : project.head_version_id || archived ? '发送指令' : '生成应用'}</button>}
             {retryInspection && <button type="submit" value="retry-inspection" className="secondary" disabled={Boolean(sending) || Boolean(pending) || runDetailsUnavailable}>重新查询所选版本</button>}
             {!running && revision && <button type="submit" value="inspect" className="secondary" disabled={Boolean(sending) || Boolean(pending) || overLimit || runDetailsUnavailable}>查询正在查看的版本</button>}
             {running && !runDetailsUnavailable && <button type="button" className="secondary" onClick={() => cancel()} disabled={Boolean(sending) || Boolean(pending)}>{sending === 'cancel' ? '正在取消…' : '取消运行'}</button>}

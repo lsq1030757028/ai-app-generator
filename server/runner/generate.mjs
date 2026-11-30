@@ -6,6 +6,7 @@ import { createWorkspace } from './workspace.mjs';
 import { appSpecPlanningInput, decideAppSpecRoute, requireObservableCountChanges } from './appspec/routing.mjs';
 import { generateSpecApplication } from './appspec/generate.mjs';
 import { asksForSpecDraft, mentionedPptxFileNames, normalizeWorkbenchDeliverables, proposeSpecDraft, unsupportedAppScope } from './spec-draft.mjs';
+import { officialDocsInstructions, officialDocsTool } from './official-docs.mjs';
 import { defaultPptxFileName, pptxFileName } from './preview-policy.mjs';
 import { coversPlatformGameplay, delegatesProductChoice, isStandardPlatformDraft, isUnspecifiedPlatformGameRequest, platformGameCase, platformGameDelivery, platformGameImplementation, platformVerificationLimits, readPlatformCoinReward, standardPlatformRoute, wantsPlatformGame } from './product-behavior.mjs';
 import { compilePlatformGame } from './platform-source.mjs';
@@ -1229,7 +1230,7 @@ export async function reviewArithmetic(runner, input, plan, signal, scope) {
   return verdict.reason;
 }
 
-export async function planRequirements(runner, input, signal, enableSpecs, routeOptions, onEvent) {
+export async function planRequirements(runner, input, signal, enableSpecs, routeOptions, onEvent, referenceTool) {
   let frozen;
   const rejections = new Set();
   let previousRejection;
@@ -1289,7 +1290,7 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
     });
   }
   const draftReply = async () => ({ question: '我整理了一份规格草案。请审阅后按此方案生成，或告诉我需要调整的地方。',
-    draft: await proposeSpecDraft(runner, { ...input, answers: clarificationAnswers }, signal, onEvent) });
+    draft: await proposeSpecDraft(runner, { ...input, answers: clarificationAnswers }, signal, onEvent, referenceTool) });
   const requestsDirectBuild = /(?:直接(?:生成|开发|实现)|\b(?:build|generate) (?:it )?directly\b)/iu.test(lastReply);
   if (canPropose && (input.priorDraft || asksForSpecDraft(lastReply) ||
       (clarificationAnswers.length && delegatesProductChoice(lastReply)) ||
@@ -1514,6 +1515,7 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
       ? { isFinalOutput: true, finalOutput: 'Acceptance plan recorded' }
       : repeatedRejection && input.confirmedDraft ? { isFinalOutput: true, finalOutput: 'Acceptance plan requires a fresh attempt' } : { isFinalOutput: false },
     instructions: [
+      ...(referenceTool ? [officialDocsInstructions] : []),
       'Classify the user intent and independently plan acceptance. Only use the supplied tool to submit.',
       'Put the complete acceptance plan object in the plan parameter. Submit only the steps needed to replay each case on a clean page.',
       'Choose inspect for information about the selected project, archive or restore for explicit project lifecycle requests, or change for generation and feature changes including feature removal. For non-change intents use empty cases.',
@@ -1582,7 +1584,7 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
         'Use runtime in-memory for supported behavior. When the user explicitly requires persistence, accounts, or outbound service calls, use persistent, account, or external and explain the requirement. If these needs are ambiguous, ask first.',
       ] : []),
     ].join(' '),
-    tools: [submit],
+    tools: referenceTool ? [submit, referenceTool] : [submit],
   });
   const planningRequest = { ...input, ...(input.confirmedDraft ? { confirmedPptxName, confirmedOutline, confirmedAppend } : {}),
     independentScope: { removesFeature: requestRemovesFeature, isolatedPeers, removalControl, removalNavigation, clockRequirements } };
@@ -1631,11 +1633,21 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   onEvent = async () => {}, signal, confirmedDraft, priorDraft, sourceBuild, sourceDraftRestored, sourceBuildLimit = 3, sourceVerification, retryEvidence, onSourceBuild, modelProfile }) {
   let runner;
   const getRunner = () => runner ??= createRunner(reserve, modelProfile);
+  const referenceTool = officialDocsTool(signal);
   const workspace = createWorkspace(baseFiles, onCheckpoint);
   if (readOnly) return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
   if (conversionAnswer !== undefined && conversionAnswer !== '确认转换') return { status: 'failed', reason: '本次未确认源码转换，原规格版本保留。' };
   if (explicitChangeConfirmation === 'rejected') return { status: 'failed', reason: '本次修改未确认，已有版本保留。' };
   if (!acceptedPlan) await onEvent('run.progress', { phase: 'requirements', state: 'started' });
+  const runtimeCheck = async (statements) => {
+    const missing = unsupportedAppScope(statements).find(({ id }) => id === 'python_execution');
+    if (!missing) return null;
+    const reason = `${missing.disclosure}${missing.alternative}`;
+    await onEvent('requirements.adjustment_required', { category: 'unsupported', summary: reason });
+    return { status: 'failed', code: 'runtime_unsupported', reason };
+  };
+  const inputLimits = await runtimeCheck([originalInstruction, confirmedDraft?.goal ?? '', ...(confirmedDraft?.features ?? []), ...(confirmedDraft?.assumptions ?? [])]);
+  if (inputLimits) return inputLimits;
   const routeOptions = {
     needsShortcut: /\bkeydown\b|\bkeyboard shortcut\b|键盘快捷键/i.test(originalInstruction),
     preserveRepresentationOnRemoval: Boolean(baseRepresentation && /^(?:please\s+)?(?:only remove\b|remove [^.!?\n]{1,90} and only (?:this|that) (?:feature|button|control)\b)|^(?:请)?仅(?:移除|删除)/i.test(originalInstruction.trim())),
@@ -1658,15 +1670,18 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
       if (result.status !== 'control_inspected' || result.artifactDigest !== base.artifactDigest) throw new Error('无法核对所选版本中的控件，请打开该版本后重试。');
       return result;
     }),
-    project: projectFacts }, signal, enableSpecs, routeOptions, onEvent);
+    project: projectFacts }, signal, enableSpecs, routeOptions, onEvent, referenceTool);
   let plan = proposal;
   if (plan.question) return { status: 'needs_clarification', question: plan.question, suggestion: plan.suggestion, draft: plan.draft };
   if (plan.status === 'verification_limit' || plan.status === 'unsupported') {
     await onEvent('requirements.adjustment_required', { category: plan.status, summary: plan.reason });
-    return { status: 'failed', reason: plan.status === 'verification_limit' ? plan.reason : `应用运行环境暂不支持该需求。${plan.reason}` };
+    return { status: 'failed', code: plan.status === 'verification_limit' ? 'verification_limit' : 'runtime_unsupported',
+      reason: plan.status === 'verification_limit' ? plan.reason : `应用运行环境暂不支持该需求。${plan.reason}` };
   }
   if (plan.intent === 'inspect') return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
   if (plan.intent === 'archive' || plan.intent === 'restore') return { status: 'lifecycle', command: plan.intent };
+  const planLimits = await runtimeCheck([plan.goal ?? '', ...(plan.rules ?? []).map(({ description }) => description ?? '')]);
+  if (planLimits) return planLimits;
   if (projectFacts?.archived) return { status: 'failed', reason: 'Restore the archived project before changing it' };
   if (!acceptedPlan && !approvedPlan && (explicitChangeConfirmation === 'required' || (plannedRemoval && projectFacts?.selectedVersionId))) {
     const approvalScope = plannedRemoval ? `你的修改请求为「${originalInstruction}」。` : plan.goal;
@@ -1694,6 +1709,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   }
 
   let buildCount = 0;
+  let failedBuildRevision = retryEvidence?.buildFailure?.sourceDigest;
   let candidate = sourceBuild?.sourceDigest === workspace.current().revision ? sourceBuild : undefined;
   let verification = candidate && sourceVerification?.artifactDigest === candidate.artifactDigest &&
     sourceVerification.requirementsDigest === plan.digest ? sourceVerification : undefined;
@@ -1707,6 +1723,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
     const result = await isolatedJob('build', { files, pptxExport: plannedPptxExport(plan) }, { signal, toolchain });
     if (result.status === 'built' && result.sourceDigest !== revision) throw new Error('Build source digest mismatch');
     candidate = result.status === 'built' ? result : undefined;
+    failedBuildRevision = candidate ? undefined : revision;
     verification = undefined;
     if (candidate) await onSourceBuild?.(candidate);
     const summary = candidate ? { status: result.status, artifactDigest: candidate.artifactDigest } : { ...result, sourceDigest: revision };
@@ -1794,6 +1811,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
       ? { isFinalOutput: true, finalOutput: plan.goal }
       : { isFinalOutput: false },
     instructions: [
+      officialDocsInstructions,
       'Fulfill the user goal in a sandboxed React web application. Use your tools to inspect, edit, build, test and repair it.',
       'Use src/main.tsx as the entry and createRoot on the existing #root. The host supplies HTML and build config. Only write files under src/ with a simple .ts, .tsx or .css suffix. Do not create .d.ts, package files or HTML. Use only React, ReactDOM, relative TS/TSX/CSS imports and the explicitly approved PPTX package when requested.',
       'The iframe disallows form submission: never use submit buttons or form onSubmit to trigger app logic. Use type=button with onClick, and handle Enter on the input if appropriate.',
@@ -1818,7 +1836,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
         'In the Export button click handler call const file = await deck.write({ outputType: "arraybuffer" }); then (window as Window & { workbenchDownloadPptx: (name: string, bytes: ArrayBuffer) => void }).workbenchDownloadPptx(fileName, file as ArrayBuffer). The parent displays the download for user confirmation. Use the exact button and .pptx file name in the frozen check and no external services.',
       ] : []),
     ].join(' '),
-    tools: [read, patch, build, verify],
+    tools: [read, patch, build, verify, referenceTool],
   });
   let response;
   if (!hasVerifiedCandidate() && !segmentChecked()) {
@@ -1831,7 +1849,8 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
     }
   }
   if (!hasVerifiedCandidate()) {
-    return { status: 'source_unverified', reason: 'No current candidate passed all frozen checks' };
+    return { status: 'source_unverified', code: failedBuildRevision === workspace.current().revision ? 'build_failed'
+      : verification?.status === 'check_failed' ? 'verification_failed' : 'source_unverified', reason: 'No current candidate passed all frozen checks' };
   }
   return { status: 'ready', plan, summary: response?.finalOutput ?? plan.goal, files: workspace.current().files, build: candidate, verification, toolchain };
 }

@@ -2,6 +2,7 @@ import { Agent, MaxTurnsExceededError, ModelBehaviorError, tool } from '@openai/
 import { z } from 'zod';
 import { maxAcceptanceCases } from './contracts.mjs';
 import { defaultPptxFileName, pptxFileName, supportedAppRuntime } from './preview-policy.mjs';
+import { officialDocsInstructions } from './official-docs.mjs';
 import { coversPlatformGameplay, describePlatformGameplay, describeStandardPlatformGoal, isUnspecifiedPlatformGameRequest, mentionsPlatformShortcut, readPlatformCoinReward, standardPlatformAssumption, wantsPlatformGame } from './product-behavior.mjs';
 
 const line = (max) => z.string().trim().min(1).max(max);
@@ -66,7 +67,26 @@ const proposalInput = z.strictObject({
   })).min(1).max(8),
 });
 
+const pythonExecutionExclusions = [
+  /(?:不|无需|禁止|移除|删除|取消|关闭|禁用|归档|恢复项目|教(?:学|初学者|用户)|教程|示范|讲解|如何|仅展示|只显示).{0,18}(?:执行|运行|Python)/iu,
+  /\b(?:without|no|do not|don't|remove|disable|archive|tutorial|teach|how to)\b.{0,45}\b(?:run|execute|python)\b/iu,
+];
+const pythonExecutionRequests = [
+  /^(?:(?:我)?(?:想要|想做|希望有|需要|请做|做|搭建|开发|生成)\s*(?:一个|个|一款)\s*)?(?:页面|应用|工具|IDE)?\s*(?:能够|能|可以|可|支持|必须)\s*在\s*(?:网页|浏览器|服务端|服务器|后台|云端)(?:页面)?\s*(?:中|内|里|上)?\s*(?:(?:真实地?|实际(?:地)?|直接|即时)\s*)?(?:运行|执行)\s*(?:用户(?:输入的)?\s*|任意\s*|自定义\s*)?(?:Python|(?:代码|脚本|程序).{0,10}Python)/iu,
+  /^(?:点击\s*(?:运行|执行)\s*后\s*)?(?:在|由)\s*(?:网页|浏览器|服务端|服务器|后台|云端)(?:页面)?\s*(?:中|内|里|上)?\s*Python\s*(?:运行时|解释器|执行器).{0,8}(?:执行|运行)/iu,
+  /^(?:点击|按下|点)\s*[「“"']?(?:运行|执行)[」”"']?.{0,15}(?:执行|运行)\s*Python/iu,
+  /^(?:(?:build|make|create)\s+(?:an?\s+)?(?:(?:web|online|browser-based)\s+)?(?:IDE|notebook|code runner)\s+(?:that\s+)?(?:can\s+)?|(?:the )?(?:app|IDE)\s+(?:must|can|should)\s+|)\b(?:run|execute)\s+(?:(?:arbitrary|user-supplied)\s+)?Python(?:\s+(?:code|scripts?))?\s+(?:in (?:the |a )?(?:browser|web page)|on (?:the |a )?server)\b/iu,
+];
+
+function requiresPythonExecution(clause) {
+  return !pythonExecutionExclusions.some((pattern) => pattern.test(clause)) &&
+    pythonExecutionRequests.some((pattern) => pattern.test(clause.trim()));
+}
+
 const runtimeConstraints = [
+  { id: 'python_execution', name: 'Python 执行环境', matchesClause: requiresPythonExecution,
+    alternative: '可以先做 Python 脚本编辑器。执行脚本需要平台接入真实的 Python 运行环境。',
+    disclosure: '当前预览不提供 Python 运行环境。' },
   { name: '外部服务', pattern: /(?:调用|接入|连接|依赖|使用|请求)\s*(?:(?:外部|第三方|云端|远程|在线)\s*(?:的\s*)?(?:AI|模型|接口|API|服务)|大模型|AI模型|OpenAI|DeepSeek|ChatGPT|GPT|LLM)|(?:外部|云端|在线)\s*(?:AI|模型).{0,16}(?:生成|创作|写|处理)|(?:HTTP(?:S)?|网络)\s*(?:请求|调用|访问|获取)|(?:从|通过)\s*(?:互联网|网络|网上|外网)\s*(?:下载|读取|获取|请求|拉取|访问|查询|抓取)|\b(?:call|use|access|connect to|invoke|request)\s+(?:an?\s+)?(?:external|third-party|cloud|remote|hosted)\s+(?:AI|model|API|service)|\b(?:call|invoke|request|access|use)\s+(?:the\s+)?(?:OpenAI|DeepSeek|ChatGPT|GPT|LLM)\s*(?:API|service|model)?|\b(?:send|make)\s+(?:an?\s+)?(?:https?|network)\s+requests?\b|\b(?:fetch|download|retrieve|pull)\b.{0,36}\bfrom (?:the )?(?:internet|web|external services?)\b/iu, alternative: '可使用预览内的固定本地规则处理内容。', disclosure: '当前预览不提供外部模型或服务调用。' },
   { name: '应用数据持久化', pattern: /自动保存|自动存入|刷新(?:页面)?后.{0,8}(?:恢复|保留)|跨(?:刷新|会话).{0,10}(?:持久|保存|恢复)|(?:服务器|云端|后台).{0,12}(?:保存|存储|持久化|数据库|记录|写入|同步)|(?:保存|存储|同步|写入).{0,12}(?:服务器|云端|数据库)|\blocalStorage\b|\bsessionStorage\b|\bIndexedDB\b|auto[- ]?save|persist.{0,24}(?:refresh|reload|sessions)/iu, alternative: '可在当前预览内编辑，并通过支持的导出操作保存成果。', disclosure: '当前预览不提供应用数据持久化。' },
   { name: '账号或多人协作', pattern: /会员账号|用户账号|注册(?:用户|账号|帐号|会员)|用户注册|账号(?:登录|系统)|用户登录|登录账号|多人协作|在线协作|\b(?:create|register|require)\s+(?:user\s+)?accounts?\b|\b(?:sign[- ]?in|authentication|real[- ]?time collaboration|multi[- ]user collaboration)\b/iu, alternative: '可在本机完成单人流程。', disclosure: '当前预览不提供多人协作。当前预览不提供账号登录。' },
@@ -77,8 +97,9 @@ export function unsupportedAppScope(statements, presentation = statements.some((
   const clauseBreaks = /[，,。；;！!？?\r\n]|但(?:是)?|不过|\bbut\b/iu;
   const negated = /(?:不(?:需要|支持|提供|使用|允许|依赖|进行|默认|通过|用|会)?|无(?:需|须)?|禁止|避免|无需|不做|不应|without|no|not|never|don't)\s*(?:再\s*)?(?:任何\s*)?$/iu;
   const clauses = statements.flatMap((statement) => statement.split(clauseBreaks));
-  return runtimeConstraints.filter(({ name, pattern }) => {
+  return runtimeConstraints.filter(({ name, pattern, matchesClause }) => {
     if (name === '动态 PPTX 文件名' && !presentation) return false;
+    if (matchesClause) return clauses.some(matchesClause);
     const matches = new RegExp(pattern.source, `${pattern.flags}g`);
     return clauses.some((clause) => Array.from(clause.matchAll(matches)).some((match) => {
       if (negated.test(clause.slice(0, match.index))) return false;
@@ -185,7 +206,7 @@ function makePptxAppendOutcomeConcrete(features, assumptions, userFacts) {
   return true;
 }
 
-export async function proposeSpecDraft(runner, { instruction, originalInstruction, answers, project, previousPlan, previousExport, priorDraft }, signal, onEvent) {
+export async function proposeSpecDraft(runner, { instruction, originalInstruction, answers, project, previousPlan, previousExport, priorDraft }, signal, onEvent, referenceTool) {
   const originalGoal = originalInstruction ?? instruction;
   const userFacts = [originalGoal, ...answers.map(({ answer }) => answer)];
   const platformGame = wantsPlatformGame(userFacts);
@@ -318,10 +339,11 @@ export async function proposeSpecDraft(runner, { instruction, originalInstructio
     },
   });
   const agent = new Agent({
-    name: 'Editable application specification proposer', model: 'deepseek-flash', tools: [submit],
+    name: 'Editable application specification proposer', model: 'deepseek-flash', tools: referenceTool ? [submit, referenceTool] : [submit],
     modelSettings: { maxTokens: 2200, parallelToolCalls: false, reasoning: { effort: 'none' }, toolChoice: 'required' },
     toolUseBehavior: () => draft ? { isFinalOutput: true, finalOutput: 'Draft recorded' } : { isFinalOutput: false },
     instructions: [
+      ...(referenceTool ? [officialDocsInstructions] : []),
       'Propose a small useful editable application specification in the user’s language. The user delegated choices to you. Make concrete product choices, not a restatement or a question. Expose uncertain defaults as assumptions and domain tradeoffs as judgments.',
       'Keep required MVP features to the user’s request and steps indispensable to the core task. Optional quality enhancements, demonstration data, convenience tools and advanced automatic processing belong in a labeled design judgment until adopted. Same-version source and acceptance receipts are delivered by the workbench; put that delivery in assumptions or capability evidence unless the actual app is explicitly meant to handle those receipts.',
       'Anchor the solution to originalGoal and the most recent user clarifications. Preserve explicit requirements. Draw on the selected project baseline when provided. Carry forward prior drafts only to the extent they serve the clarified user scope.',
