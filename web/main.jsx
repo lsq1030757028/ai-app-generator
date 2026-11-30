@@ -121,7 +121,7 @@ function internalLimit(reason) {
   return typeof reason === 'string' && /budget|max turns|预算|内部轮次|额度/i.test(reason);
 }
 
-function ProjectStart({ create, check, close, initial, workspaceEpoch, pending, setPending, draftName, saveDraftName, clearCreatedName }) {
+function ProjectStart({ create, check, close, initial, workspaceEpoch, pending, setPending, draftName, saveDraftName, clearCreatedName, createAllowed }) {
   const title = draftName || pending?.body.title || '';
   const [validation, setValidation] = useState('');
   const [draftSaveFailed, setDraftSaveFailed] = useState(false);
@@ -160,7 +160,7 @@ function ProjectStart({ create, check, close, initial, workspaceEpoch, pending, 
 
   async function submit(event, replay = false) {
     event?.preventDefault();
-    if (gate.current || expired || (pending && !replay)) return;
+    if ((!createAllowed && !(replay && pending)) || gate.current || expired || (pending && !replay)) return;
     if (!title.trim()) {
       setValidation('请输入项目名称。');
       field.current?.focus();
@@ -182,6 +182,7 @@ function ProjectStart({ create, check, close, initial, workspaceEpoch, pending, 
     catch (error) {
       if (uncertain(error)) setValidation('尚未确认项目是否创建，请先核对本次请求。');
       else if (error.status === 412) setValidation('原工作台会话已失效。可以刷新并核对会话。');
+      else if (error.status === 428 && replay) setValidation('已保留原请求。可以核对是否已创建，或配置模型后用同一请求重试。');
       else {
         const stored = await retainCreate(null, request);
         if (stored && !draftName) saveDraftName(request.body.title);
@@ -235,7 +236,7 @@ function ProjectStart({ create, check, close, initial, workspaceEpoch, pending, 
           setValidation('');
         }}>{expired ? '在当前会话编辑名称' : '继续编辑项目名称'}</button>
           : pending && !sending ? <button type="button" onClick={checkRequest} disabled={checking}>{checking ? '正在核对请求' : '核对创建请求'}</button>
-          : <button type="submit" disabled={sending}>{sending ? '正在创建项目' : '创建项目，下一步描述应用'}</button>}
+          : <button type="submit" disabled={sending || !createAllowed}>{sending ? '正在创建项目' : '创建项目，下一步描述应用'}</button>}
         {canReplay && !expired && <button type="button" onClick={() => submit(null, true)}>用原请求重试创建</button>}
         {close && <button className="secondary" type="button" onClick={close} disabled={sending || checking}>返回项目</button>}
       </div>
@@ -1383,6 +1384,8 @@ function Workspace({ access }) {
   const [focusProject, setFocusProject] = useState(null);
   const [unavailable, setUnavailable] = useState(false);
   const [workspaceEpoch, setWorkspaceEpoch] = useState(null);
+  const [modelReady, setModelReady] = useState(undefined);
+  const modelSettings = useRef(null);
   const listSequence = useRef(0);
   const viewSequence = useRef(0);
   const draftNameRef = useRef(draftName);
@@ -1446,8 +1449,13 @@ function Workspace({ access }) {
 
   async function create(request) {
     const version = viewSequence.current;
-    const added = await post('/projects', request.body, request.epoch);
-    displayCreated(added, version);
+    try {
+      const added = await post('/projects', request.body, request.epoch);
+      displayCreated(added, version);
+    } catch (error) {
+      if (error.status === 428) setModelReady(false);
+      throw error;
+    }
   }
 
   async function checkCreate(request) {
@@ -1466,12 +1474,15 @@ function Workspace({ access }) {
   }
 
   const initial = projects?.length === 0;
+  const startingProject = initial || creating;
+  const createAllowed = !access || modelReady === true;
   const visibleProjects = projects?.filter(({ archived_at: archived }) => projectFilter === 'all' || Boolean(archived) === (projectFilter === 'archived'));
   const retainedTitle = pendingCreation?.body.title ?? draftName;
   return <div className="app">
     <header className="masthead">
       <div className="mark" aria-hidden="true">✦</div><h1>AI 应用生成器</h1><span className="local-status">本机运行</span>
-      <ModelSettings key={workspaceEpoch} workspaceEpoch={workspaceEpoch} api={api} />
+      <ModelSettings key={workspaceEpoch} workspaceEpoch={workspaceEpoch} api={api} ref={modelSettings}
+        onProjectReadiness={access ? setModelReady : undefined} />
       {access && <button type="button" className="secondary" onClick={access.logout} disabled={access.busy}>退出工作台</button>}
       {access?.notice && <span className="error" role="alert">{access.notice}</span>}
     </header>
@@ -1480,7 +1491,7 @@ function Workspace({ access }) {
         <h2>项目</h2>
         {projects && !initial && <button type="button" className="secondary" onClick={() => { viewSequence.current += 1; setCreating(true); }}>新建项目</button>}
       </div>
-      {initial && <p>创建后，项目会出现在这里。</p>}
+      {initial && createAllowed && <p>创建后，项目会出现在这里。</p>}
       {projects && !initial && <label className="project-filter" htmlFor="project-filter">项目范围
         <select id="project-filter" value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
           <option value="all">全部</option><option value="active">进行中</option><option value="archived">已归档</option>
@@ -1504,8 +1515,16 @@ function Workspace({ access }) {
         <LocalDraftsFromUnavailableProjects offline />
       </div>
         : !projects ? <p role="status">正在读取项目…</p>
-          : initial || creating ? <ProjectStart initial={initial} create={create} check={checkCreate} close={creating && !initial ? () => selectProject(selection) : null} workspaceEpoch={workspaceEpoch}
-            pending={pendingCreation} setPending={setPendingCreation} draftName={draftName} saveDraftName={saveDraftName} clearCreatedName={clearCreatedName} />
+          : startingProject ? <>
+            {!createAllowed && <section className="empty" aria-labelledby="project-model-title">
+              <h2 id="project-model-title">{modelReady === null ? '暂时无法确认模型设置' : '先配置模型，再新建项目'}</h2>
+              {modelReady === undefined ? <p role="status">正在读取模型设置…</p>
+                : <><p>添加 DeepSeek API Key，检测连接后选择一个可用模型并设为默认。</p>
+                  <button type="button" onClick={() => modelSettings.current?.open()}>配置 API Key 和模型</button></>}
+            </section>}
+            {(createAllowed || pendingCreation) && <ProjectStart initial={initial} create={create} check={checkCreate} close={creating && !initial ? () => selectProject(selection) : null} workspaceEpoch={workspaceEpoch}
+              pending={pendingCreation} setPending={setPendingCreation} draftName={draftName} saveDraftName={saveDraftName} clearCreatedName={clearCreatedName} createAllowed={createAllowed} />}
+          </>
             : selection ? <ProjectWorkbench key={selection} id={selection} focusComposer={focusProject === selection} refreshProjects={refreshProjects} workspaceEpoch={workspaceEpoch} unsavedProjects={unsavedProjects} /> : null}
       {!unavailable && projects && <LocalDraftsFromUnavailableProjects projects={projects} />}
     </main>

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, writeFile } from 'node:fs/promises';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { hashInvite } from '../server/invite-access.mjs';
+import { openRepository } from '../server/storage/repository.mjs';
 
 const data = await mkdtemp(join(tmpdir(), 'appgen-invite-check-'));
 const path = join(data, 'invites.json');
@@ -55,12 +57,42 @@ try {
   await ownPage.getByRole('alert').getByText('邀请码无效，请核对后重试。').waitFor();
   assert.equal(await ownPage.getByLabel('邀请码').inputValue(), '');
   await login(ownPage, owner);
+  const defaultModel = 'deepseek-flash';
+  async function finishFixtureCheck(context, credentialId, status) {
+    const cookies = await context.cookies();
+    const invitation = cookies.find(({ name }) => name === 'appgen_access');
+    assert.ok(invitation);
+    const repository = openRepository(data);
+    try {
+      const { owner_id: ownerId } = repository.inviteSession(invitation.value);
+      const { checkId } = repository.models.startCheck(ownerId, credentialId);
+      repository.models.finishCheck(ownerId, credentialId, checkId, { status,
+        ...(status === 'ready' ? { models: [{ id: defaultModel, name: 'DeepSeek Flash' }] } : {}) });
+    } finally { repository.close(); }
+  }
+  async function configureModel(page, context, label, assertBlocked) {
+    await page.getByRole('button', { name: '配置 API Key 和模型' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Key 名称').fill(label);
+    await dialog.getByLabel('API Key', { exact: true }).fill('synthetic-invite-key');
+    await dialog.getByRole('button', { name: '保存 Key', exact: true }).click();
+    await dialog.getByText('Key 已保存。检测连接后即可选择可用模型。').waitFor();
+    if (assertBlocked) await assertBlocked();
+    const { keys } = await (await context.request.get(`${origin}/api/model-settings`)).json();
+    assert.equal(keys[0].status, 'unchecked');
+    await finishFixtureCheck(context, keys[0].id, 'ready');
+    if (assertBlocked) await assertBlocked();
+    await dialog.getByRole('button', { name: '刷新设置' }).click();
+    await dialog.getByLabel('可用模型').selectOption({ label: 'DeepSeek Flash' });
+    await dialog.getByRole('button', { name: '设为默认' }).click();
+    await dialog.getByText('默认模型已更新。', { exact: false }).waitFor();
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    return keys[0].id;
+  }
+  await configureModel(ownPage, ownContext, 'Owner model key');
   await ownPage.getByRole('textbox', { name: '项目名称' }).fill('Owner project');
   await ownPage.getByRole('button', { name: '创建项目，下一步描述应用' }).click();
   await ownPage.getByRole('textbox', { name: '应用需求' }).waitFor();
-  assert.equal((await ownContext.request.post(`${origin}/api/model-settings/keys`, {
-    headers: { Origin: origin }, data: { label: 'Owner model key', key: 'synthetic-invite-key' },
-  })).status(), 201);
   const owner2 = await browser.newContext();
   await login(await owner2.newPage(), owner);
   assert.equal((await (await owner2.request.get(`${origin}/api/projects`)).json())[0].title, 'Owner project');
@@ -73,7 +105,36 @@ try {
   await login(await judgeB.newPage(), reviewer);
   assert.deepEqual(await (await judgeA.request.get(`${origin}/api/projects`)).json(), []);
   assert.deepEqual((await (await judgeB.request.get(`${origin}/api/model-settings`)).json()).keys, []);
-  assert.equal((await judgeA.request.post(`${origin}/api/projects`, { headers: { Origin: origin }, data: { title: 'Judge project' } })).status(), 201);
+  await judgePage.getByRole('heading', { name: '先配置模型，再新建项目' }).waitFor();
+  assert.equal(await judgePage.getByRole('textbox', { name: '项目名称' }).count(), 0);
+  const create = { headers: { Origin: origin }, data: { title: 'Judge project', requestId: randomUUID() } };
+  const assertBlocked = async () => {
+    assert.equal((await judgeA.request.post(`${origin}/api/projects`, create)).status(), 428);
+    assert.deepEqual(await (await judgeA.request.get(`${origin}/api/projects`)).json(), []);
+  };
+  await assertBlocked();
+  const judgeKey = await configureModel(judgePage, judgeA, 'Reviewer model key', assertBlocked);
+  await judgePage.getByRole('textbox', { name: '项目名称' }).fill(create.data.title);
+  await judgePage.getByRole('button', { name: '创建项目，下一步描述应用' }).click();
+  await judgePage.getByRole('textbox', { name: '应用需求' }).waitFor();
+  assert.equal((await judgeA.request.post(`${origin}/api/projects`, { ...create, data: { ...create.data, title: 'Original receipt' } })).status(), 201);
+  await judgePage.getByRole('button', { name: '新建项目', exact: true }).click();
+  await judgePage.getByRole('textbox', { name: '项目名称' }).fill('Unconfirmed project');
+  await judgePage.route(`${origin}/api/projects`, (route) => route.request().method() === 'POST' ? route.abort() : route.continue());
+  await judgePage.getByRole('button', { name: '创建项目，下一步描述应用' }).click();
+  await judgePage.getByText('尚未确认项目是否创建，请先核对本次请求。').waitFor();
+  await judgePage.unroute(`${origin}/api/projects`);
+  await finishFixtureCheck(judgeA, judgeKey, 'invalid');
+  assert.equal((await judgeA.request.post(`${origin}/api/projects`, { ...create, data: { ...create.data, title: 'Original receipt' } })).status(), 201);
+  assert.equal((await judgeA.request.post(`${origin}/api/projects`, { ...create, data: { title: 'Blocked after invalidation' } })).status(), 428);
+  await judgePage.reload();
+  await judgePage.getByRole('button', { name: '核对创建请求' }).click();
+  await judgePage.getByRole('button', { name: '用原请求重试创建' }).click();
+  await judgePage.getByText('已保留原请求。可以核对是否已创建，或配置模型后用同一请求重试。').waitFor();
+  await judgePage.getByRole('button', { name: 'Judge project', exact: true }).click();
+  await judgePage.getByRole('textbox', { name: '应用需求' }).waitFor();
+  await judgePage.getByRole('button', { name: '新建项目', exact: true }).click();
+  await judgePage.getByRole('heading', { name: '先配置模型，再新建项目' }).waitFor();
   assert.deepEqual(await (await judgeB.request.get(`${origin}/api/projects`)).json(), []);
   await judgePage.reload();
   await judgePage.getByRole('button', { name: '退出工作台' }).click();

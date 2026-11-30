@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 const settingsPath = '/model-settings';
 const keyPath = (id) => `${settingsPath}/keys/${encodeURIComponent(id)}`;
@@ -56,7 +56,7 @@ function KeyRow({ item, current, pending, onCheck, onRemove }) {
   </li>;
 }
 
-export function ModelSettings({ workspaceEpoch, api }) {
+export function ModelSettings({ workspaceEpoch, api, onProjectReadiness, ref }) {
   const dialog = useRef(null);
   const trigger = useRef(null);
   const secret = useRef(null);
@@ -79,15 +79,18 @@ export function ModelSettings({ workspaceEpoch, api }) {
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
       setSettings(next);
+      onProjectReadiness?.(next.canCreateProject === true);
       if (resetChoice) setChoice(null);
       if (success) setFeedback({ text: success(next) });
       return true;
     } catch (error) {
       if (error.status === 412) {
+        onProjectReadiness?.(null);
         setSettings(null);
         setChoice(null);
         setFeedback({ error: true, text: '工作台会话已变化。请重新加载页面后打开模型设置。' });
       } else {
+        if (kind === 'read') onProjectReadiness?.(null);
         setFeedback({ error: true, text: operationErrors[kind] });
       }
       return false;
@@ -103,6 +106,11 @@ export function ModelSettings({ workspaceEpoch, api }) {
     dialog.current.showModal();
     if (!inFlight.current) void load();
   }
+
+  useImperativeHandle(ref, () => ({ open: openSettings }));
+  useEffect(() => {
+    if (workspaceEpoch && onProjectReadiness) void load();
+  }, [workspaceEpoch, onProjectReadiness]);
 
   function closeSettings() {
     if (secret.current) secret.current.value = '';
@@ -191,7 +199,9 @@ export function ModelSettings({ workspaceEpoch, api }) {
               <button type="button" className="model-text-button" disabled={Boolean(pending)} onClick={() => void load()}>刷新设置</button>
             </div>
             {selection ? <p>当前默认为 <strong>{currentName}</strong>{currentSource && `（${currentSource}）`}。
-              {!currentAvailable && <> 当前默认项不可用，请重新检测 Key 或选择可用模型。</>}
+              {!currentAvailable && (onProjectReadiness && settings.canCreateProject
+                ? ' 当前工作台仍有支持此模型的可用 Key。'
+                : ' 当前默认项不可用，请重新检测 Key 或选择可用模型。')}
             </p> : <p>尚未设置默认模型。{options.size ? '可从下方选择。' : '请先添加并检测 Key。'}</p>}
             <form className="model-select-form" onSubmit={selectModel}>
               <label>可用模型

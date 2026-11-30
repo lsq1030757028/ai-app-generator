@@ -20,6 +20,7 @@ const models = [{ id: modelA, name: 'Flash' }, { id: modelB, name: 'Pro' }];
 const a = repository.models.add(first, 'First', sampleA);
 const b = repository.models.add(first, 'Backup', sampleB);
 assert.equal(repository.models.view(first, false).keys[0].status, 'unchecked');
+assert.equal(repository.models.hasUsableDefault(first), false);
 assert.equal(repository.models.view(second, false).keys.length, 0);
 assert.throws(() => repository.models.startCheck(second, a), { statusCode: 404 });
 assert.throws(() => repository.models.remove(second, a), { statusCode: 404 });
@@ -37,6 +38,7 @@ repository.models.finishCheck(first, a, restartCheck.checkId, { status: 'ready',
 const checkBackup = repository.models.startCheck(first, b);
 repository.models.finishCheck(first, b, checkBackup.checkId, { status: 'ready', models });
 repository.models.select(first, a, modelB, false);
+assert.equal(repository.models.hasUsableDefault(first), true);
 const project = repository.createProject(first, 'Pool smoke');
 const payload = { requestId: randomUUID(), sourceBaseVersionId: null, expectedHeadVersionId: null, instruction: 'Make a counter' };
 const job = repository.enqueue(first, project.id, payload);
@@ -68,6 +70,7 @@ const provider = modelProviderFor(profile, 'unused-legacy', (key) => ({
 assert.deepEqual(await provider.getModel().getResponse({}), { checked: true });
 assert.deepEqual(calls, ['first', 'backup']);
 assert.equal(repository.models.view(first, false).keys.find(({ id }) => id === a).status, 'invalid');
+assert.equal(repository.models.hasUsableDefault(first), true);
 assert.equal(JSON.stringify(repository.models.view(first, true)).includes(sampleB), false);
 const providerError = modelProviderFor(profile, null, () => ({
   getModel: () => ({
@@ -89,6 +92,7 @@ await assert.rejects(interruptedProvider.getStreamedResponse({}).next(), (error)
 repository.models.remove(first, a);
 assert.deepEqual(repository.models.runModel(job.id).credentials.map(({ id }) => id), [b]);
 repository.models.remove(first, b);
+assert.equal(repository.models.hasUsableDefault(first), false);
 await assert.rejects(provider.getModel().getResponse({}), /没有可用的 Key/u);
 assert.throws(() => modelProviderFor(repository.models.runModel(job.id), 'unused-legacy'), /没有可用的 Key/u);
 const expiryCredential = repository.models.add(second, 'Has expiry', sampleA);

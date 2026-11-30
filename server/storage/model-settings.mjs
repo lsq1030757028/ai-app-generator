@@ -63,6 +63,10 @@ export function createModelSettings({ directory, get, all, run, now, CommandErro
   };
 
   return {
+    hasUsableDefault(owner) {
+      const preference = settings(owner);
+      return Boolean(preference?.credential_id && rowsFor(owner, preference.model).length);
+    },
     purgeExpired() {
       return run('DELETE FROM model_credentials WHERE owner_id IN (SELECT id FROM sessions WHERE expires_at<=?)', now()).changes;
     },

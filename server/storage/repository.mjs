@@ -236,13 +236,16 @@ export function openRepository(directory, now = Date.now) {
       });
     },
     closeInvite: (token) => { if (token) run('DELETE FROM invite_sessions WHERE token=?', token); },
-    createProject(owner, title, requestId) {
+    createProject(owner, title, requestId, { requireModel = false } = {}) {
       return transaction(() => {
         const titleDigest = requestId ? digest(title) : null;
         const existing = requestId && get('SELECT title_digest, project_id FROM project_create_requests WHERE owner_id = ? AND request_id = ?', owner, requestId);
         if (existing) {
           if (existing.title_digest !== titleDigest) throw new CommandError(409, 'Request ID already has different inputs');
           return requireProject(owner, existing.project_id);
+        }
+        if (requireModel && !models.hasUsableDefault(owner)) {
+          throw new CommandError(428, '请先添加并检测 DeepSeek API Key，再设置可用的默认模型。');
         }
         const id = randomUUID();
         run('INSERT INTO projects(id, owner_id, title, created_at) VALUES (?, ?, ?, ?)', id, owner, title, now());

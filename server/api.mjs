@@ -112,7 +112,8 @@ server.delete(`${apiPrefix}/access`, (request, reply) => {
 });
 
 server.get(`${apiPrefix}/session`, (request) => ({ epoch: workspaceEpoch(request.appSession) }));
-const modelSettings = (owner) => repository.models.view(owner, environmentModels);
+const modelSettings = (owner) => ({ ...repository.models.view(owner, environmentModels),
+  canCreateProject: !invites || repository.models.hasUsableDefault(owner) });
 server.get(`${apiPrefix}/model-settings`, (request) => modelSettings(request.appSession));
 server.post(`${apiPrefix}/model-settings/keys`, (request, reply) => {
   const { label, key } = modelKeyInput.parse(request.body);
@@ -137,7 +138,7 @@ server.put(`${apiPrefix}/model-settings/selection`, (request) => {
 server.get(`${apiPrefix}/projects`, (request) => repository.projects(request.appSession).map(viewProject));
 server.post(`${apiPrefix}/projects`, (request, reply) => {
   const body = projectInput.parse(request.body);
-  return reply.code(201).send(viewProject(repository.createProject(request.appSession, body.title, body.requestId)));
+  return reply.code(201).send(viewProject(repository.createProject(request.appSession, body.title, body.requestId, { requireModel: Boolean(invites) })));
 });
 server.get(`${apiPrefix}/projects/requests/:requestId`, (request) => ({
   project: viewProject(repository.projectCreateRequest(request.appSession, requestId.parse(request.params.requestId))),
