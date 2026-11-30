@@ -8,6 +8,7 @@ import { generateSpecApplication } from './appspec/generate.mjs';
 import { asksForSpecDraft, mentionedPptxFileNames, normalizeWorkbenchDeliverables, proposeSpecDraft, unsupportedAppScope } from './spec-draft.mjs';
 import { officialDocsInstructions, officialDocsTool } from './official-docs.mjs';
 import { defaultPptxFileName, pptxFileName } from './preview-policy.mjs';
+import { assessRuntimeRequirements, runtimeAssessmentVersion, runtimeRequirementsSchema, runtimeScopeInstructions } from './runtime-requirements.mjs';
 import { coversPlatformGameplay, delegatesProductChoice, isStandardPlatformDraft, isUnspecifiedPlatformGameRequest, platformGameCase, platformGameDelivery, platformGameImplementation, platformVerificationLimits, readPlatformCoinReward, standardPlatformRoute, wantsPlatformGame } from './product-behavior.mjs';
 import { compilePlatformGame } from './platform-source.mjs';
 import { localEnvironmentModel } from '../config.mjs';
@@ -23,6 +24,7 @@ const arithmeticReview = z.strictObject({ requestedArithmetic: z.enum(['required
   planArithmetic: z.enum(['matches', 'mismatch', 'not_applicable']),
   reason: z.string().trim().min(1).max(500) });
 const requestScopeSchema = z.strictObject({ required: z.boolean(), requirement: z.string().trim().min(1).max(500),
+  runtimeRequirements: runtimeRequirementsSchema,
   removesFeature: z.boolean(), question: z.string().trim().max(500),
   suggestion: z.string().trim().max(220).default(''), clarificationKind: z.enum(['', 'open_ended', 'essential_choice']).default(''), delegateDraft: z.boolean().default(false),
   applicationIdea: z.strictObject({ input: z.string().trim().min(1).max(60), workflow: z.string().trim().min(1).max(70),
@@ -1110,22 +1112,34 @@ function createRunner(reserve, modelProfile) {
   });
 }
 
+function runtimeUserStatements(input) {
+  const { clarificationAnswers } = requestHistory(input);
+  return [input.originalInstruction ?? input.instruction,
+    ...(input.userAnswers ?? clarificationAnswers.map(({ answer }) => answer)),
+    ...(input.confirmedDraft ? [input.confirmedDraft.goal, ...input.confirmedDraft.features, ...input.confirmedDraft.assumptions] : []),
+  ];
+}
+
 export async function readRequestScope(runner, input, signal) {
   let scope;
+  const userStatements = runtimeUserStatements(input);
   const submit = tool({
     name: 'submit_request_scope',
-    description: 'Identify required calculations, feature removal and any requested unresolved clarification.',
+    description: 'Identify application runtime dependencies, required calculations, feature removal and unresolved clarification.',
     parameters: requestScopeSchema,
     execute: async (result) => {
-      scope = result;
+      const runtimeAssessment = assessRuntimeRequirements(result.runtimeRequirements, userStatements);
+      if (!runtimeAssessment) return { status: 'rejected', reason: 'Each runtime dependency must have an exact quote from userStatements.' };
+      scope = { ...result, runtimeAssessment };
       return { status: 'recorded' };
     },
   });
   const reader = new Agent({
     name: 'Independent change scope reader', model, tools: [submit],
-    modelSettings: { maxTokens: 1400, parallelToolCalls: false, reasoning: { effort: 'none' }, toolChoice: 'required' },
-    toolUseBehavior: () => scope ? { isFinalOutput: true, finalOutput: 'Arithmetic requirement recorded' } : { isFinalOutput: false },
+    modelSettings: { maxTokens: 2200, parallelToolCalls: false, reasoning: { effort: 'none' }, toolChoice: 'required' },
+    toolUseBehavior: () => scope ? { isFinalOutput: true, finalOutput: 'Request scope recorded' } : { isFinalOutput: false },
     instructions: [
+      runtimeScopeInstructions,
       'Read the original user instruction and its clarification independently. Mark required when the request calls for a calculation, conversion, increment or displayed aggregate count. Record fixed display precision, literal examples and formula operations. Titles and static labels do not add arithmetic.',
       'If the user positively asks to show or record the current clock, copy the full literal behavior clause into clockOutputQuote. Copy the exact named trigger into clockTrigger, and the literal phrase describing the trigger action, name and control type into clockTriggerQuote. Leave these fields empty for clock exclusions, labels, sample dates and user-entered dates.',
       'Mark removesFeature when changing a selected existing version would remove, disable or hide an existing control or function, including indirect wording such as “I want the Help button removed” or “hide the report tab”. Renaming or changing the arithmetic of a control that remains present, adding a delete-entry control to an app, and archiving a project are different operations.',
@@ -1141,7 +1155,7 @@ export async function readRequestScope(runner, input, signal) {
       'For pptxTitleSources, return the exact names of distinct user inputs explicitly assigned as the PowerPoint file title metadata for different templates or modes. Copy a short verbatim phrase assigning each metadata source. When one phrase assigns multiple fields, use it for each distinct field. Reusing the same field in separate template instances is one source. Do not include outline, slide headings, or file name unless the user explicitly assigns them to file title metadata.',
     ].join(' '),
   });
-  await runScopeReader(runner, reader, { instruction: input.instruction, confirmedDraft: input.confirmedDraft,
+  await runScopeReader(runner, reader, { instruction: input.instruction, userStatements, confirmedDraft: input.confirmedDraft,
     existingVersion: Boolean(input.project?.selectedVersionId) }, () => scope, signal);
   if (!scope) throw new Error('模型暂未完成需求核对。原需求会保留，可以重新运行。');
   return scope;
@@ -1269,6 +1283,8 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
   const confirmedPptxName = confirmedPptxNames?.[0] ?? input.previousExport?.fileName ?? defaultPptxFileName;
   const confirmedAppend = confirmedAppendScenarios(input.confirmedDraft);
   const confirmedOutline = confirmedOutlineScenarios(input.confirmedDraft);
+  const requestScope = await readRequestScope(runner, input, signal);
+  if (requestScope.runtimeAssessment.status || requestScope.runtimeAssessment.question) return requestScope.runtimeAssessment;
   if (confirmedStatements) {
     const limits = unsupportedAppScope(confirmedStatements);
     if (limits.length) return { status: 'unsupported', reason: limits.map(({ name, alternative }) => `${name}。${alternative}`).join(' ') };
@@ -1295,7 +1311,6 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
   if (canPropose && (input.priorDraft || asksForSpecDraft(lastReply) ||
       (clarificationAnswers.length && delegatesProductChoice(lastReply)) ||
       (platformGame && !input.project?.selectedVersionId && !requestsDirectBuild))) return draftReply();
-  const requestScope = await readRequestScope(runner, input, signal);
   if (canPropose && requestScope.delegateDraft && /建议|推荐|你来|你定|你决定|\b(?:suggest|recommend|propose|you choose|up to you)\b/iu.test(lastReply)) return draftReply();
   const implicitRemoval = input.project?.selectedVersionId && requestScope.removesFeature && !input.mustConfirm
     ? await reviewImplicitRemoval(runner, input.instruction, signal) : null;
@@ -1390,15 +1405,25 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
     ? 'checking' : /\b(?:uncheck|unchecking|clear|clearing|undo|deselect)\b|取消|撤销/u.test(isolationPhrase) ? 'clearing' : undefined;
   const acceptanceSchema = useStructuredPlan ? appSpecPlanningInput : planningInput;
   const { $schema, ...planSchema } = z.toJSONSchema(acceptanceSchema);
+  const { $schema: runtimeJsonSchema, ...runtimeSchema } = z.toJSONSchema(runtimeRequirementsSchema);
+  const userStatements = runtimeUserStatements(input);
   const submit = tool({
     name: 'submit_acceptance_plan',
     description: 'Freeze acceptance cases from the user intent, or request clarification before writing.',
     strict: false,
-    parameters: { type: 'object', properties: { plan: planSchema }, required: ['plan'], additionalProperties: false },
+    parameters: { type: 'object', properties: { plan: planSchema, runtimeRequirements: runtimeSchema },
+      required: ['plan', 'runtimeRequirements'], additionalProperties: false },
     execute: async (submission) => {
       if (frozen) return { status: 'already_recorded' };
       try {
         const plan = acceptanceSchema.parse(submission.plan);
+        const runtimeRequirements = runtimeRequirementsSchema.parse(submission.runtimeRequirements);
+        const runtimeAssessment = assessRuntimeRequirements(runtimeRequirements, userStatements);
+        if (!runtimeAssessment) throw new Error('Each runtime dependency must have an exact quote from userStatements. Remove dependencies introduced by this plan that the user did not request.');
+        if (runtimeAssessment.status || runtimeAssessment.question) {
+          frozen = runtimeAssessment;
+          return { status: 'recorded' };
+        }
         const requiresVisibleFilename = [requestText, ...(confirmedStatements ?? [])].some((statement) =>
           /(?:显示|展示|呈现|标注).{0,12}文件名|文件名.{0,12}(?:可见|显示|展示)|\b(?:show|display|render).{0,20}(?:file name|filename)\b/iu.test(statement));
         useSinglePptxExportAction(plan, requiresVisibleFilename);
@@ -1517,6 +1542,8 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
     instructions: [
       ...(referenceTool ? [officialDocsInstructions] : []),
       'Classify the user intent and independently plan acceptance. Only use the supplied tool to submit.',
+      runtimeScopeInstructions,
+      'For each required user behavior, independently recheck what it needs at runtime. Report an unavailable dependency in runtimeRequirements even if the plan would otherwise omit or simulate that behavior. Only add dependencies supported by the current application runtime to a proposed implementation.',
       'Put the complete acceptance plan object in the plan parameter. Submit only the steps needed to replay each case on a clean page.',
       'Choose inspect for information about the selected project, archive or restore for explicit project lifecycle requests, or change for generation and feature changes including feature removal. For non-change intents use empty cases.',
       'Never classify a request to remove a feature as an instruction to archive the whole project. Clarify when the target is uncertain.',
@@ -1586,7 +1613,7 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
     ].join(' '),
     tools: referenceTool ? [submit, referenceTool] : [submit],
   });
-  const planningRequest = { ...input, ...(input.confirmedDraft ? { confirmedPptxName, confirmedOutline, confirmedAppend } : {}),
+  const planningRequest = { ...input, userStatements, ...(input.confirmedDraft ? { confirmedPptxName, confirmedOutline, confirmedAppend } : {}),
     independentScope: { removesFeature: requestRemovesFeature, isolatedPeers, removalControl, removalNavigation, clockRequirements } };
   for (const freshAttempt of [false, true]) {
     previousRejection = undefined;
@@ -1629,7 +1656,7 @@ async function inspectApplication(runner, instruction, workspace, projectFacts, 
 
 export async function generateApplication({ instruction, baseFiles = {}, previousPlan, projectFacts, acceptedPlan, baseRepresentation, specCheckpoint, readOnly, conversionAnswer,
   explicitChangeConfirmation, previousExport, allowExportRemoval, enableSpecs, checkpointSpec, reserve, onCheckpoint, findToolReceipt, readBaseArtifact, onPlan,
-  originalInstruction = instruction, approvedPlan,
+  originalInstruction = instruction, approvedPlan, userAnswers,
   onEvent = async () => {}, signal, confirmedDraft, priorDraft, sourceBuild, sourceDraftRestored, sourceBuildLimit = 3, sourceVerification, retryEvidence, onSourceBuild, modelProfile }) {
   let runner;
   const getRunner = () => runner ??= createRunner(reserve, modelProfile);
@@ -1639,23 +1666,16 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   if (conversionAnswer !== undefined && conversionAnswer !== '确认转换') return { status: 'failed', reason: '本次未确认源码转换，原规格版本保留。' };
   if (explicitChangeConfirmation === 'rejected') return { status: 'failed', reason: '本次修改未确认，已有版本保留。' };
   if (!acceptedPlan) await onEvent('run.progress', { phase: 'requirements', state: 'started' });
-  const runtimeCheck = async (statements) => {
-    const missing = unsupportedAppScope(statements).find(({ id }) => id === 'python_execution');
-    if (!missing) return null;
-    const reason = `${missing.disclosure}${missing.alternative}`;
-    await onEvent('requirements.adjustment_required', { category: 'unsupported', summary: reason });
-    return { status: 'failed', code: 'runtime_unsupported', reason };
-  };
-  const inputLimits = await runtimeCheck([originalInstruction, confirmedDraft?.goal ?? '', ...(confirmedDraft?.features ?? []), ...(confirmedDraft?.assumptions ?? [])]);
-  if (inputLimits) return inputLimits;
   const routeOptions = {
     needsShortcut: /\bkeydown\b|\bkeyboard shortcut\b|键盘快捷键/i.test(originalInstruction),
     preserveRepresentationOnRemoval: Boolean(baseRepresentation && /^(?:please\s+)?(?:only remove\b|remove [^.!?\n]{1,90} and only (?:this|that) (?:feature|button|control)\b)|^(?:请)?仅(?:移除|删除)/i.test(originalInstruction.trim())),
     resetControls: baseRepresentation?.spec?.view.filter(({ kind, action }) => kind === 'button' &&
       baseRepresentation.spec.actions.some(({ id, kind }) => id === action && kind === 'reset-state')).map(({ label }) => label),
   };
-  const { plannedRemoval, ...proposal } = acceptedPlan ?? approvedPlan ?? await planRequirements(getRunner(), { instruction, originalInstruction, previousPlan, previousExport, allowExportRemoval,
-    confirmedDraft, priorDraft,
+  const scopeInput = { instruction, originalInstruction, confirmedDraft, userAnswers, project: projectFacts };
+  const { plannedRemoval, runtimeAssessmentVersion: approvedRuntimeVersion, ...proposal } = acceptedPlan ?? approvedPlan ?? await planRequirements(getRunner(), {
+    ...scopeInput, previousPlan, previousExport, allowExportRemoval,
+    priorDraft,
     confirmationReceived: explicitChangeConfirmation === 'confirmed', mustConfirm: explicitChangeConfirmation === 'required',
     knownRemovalControls: baseRepresentation?.spec.view.filter(({ kind }) => appSpecControlRoles[kind]).map(({ kind, label }) =>
       ({ name: label, role: appSpecControlRoles[kind] })) ??
@@ -1670,8 +1690,15 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
       if (result.status !== 'control_inspected' || result.artifactDigest !== base.artifactDigest) throw new Error('无法核对所选版本中的控件，请打开该版本后重试。');
       return result;
     }),
-    project: projectFacts }, signal, enableSpecs, routeOptions, onEvent, referenceTool);
+  }, signal, enableSpecs, routeOptions, onEvent, referenceTool);
   let plan = proposal;
+  // An old pending approval has not been accepted yet. Recheck its scope once before authoring.
+  if (!acceptedPlan && approvedPlan?.goal && approvedRuntimeVersion !== runtimeAssessmentVersion) {
+    const { runtimeAssessment } = await readRequestScope(getRunner(), scopeInput, signal);
+    if (runtimeAssessment.status) plan = runtimeAssessment;
+    if (runtimeAssessment.question) plan = { status: 'verification_limit',
+      reason: `旧审批的方案还需明确运行条件。${runtimeAssessment.question}请补充到保留的需求中后重新提交。` };
+  }
   if (plan.question) return { status: 'needs_clarification', question: plan.question, suggestion: plan.suggestion, draft: plan.draft };
   if (plan.status === 'verification_limit' || plan.status === 'unsupported') {
     await onEvent('requirements.adjustment_required', { category: plan.status, summary: plan.reason });
@@ -1680,17 +1707,16 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   }
   if (plan.intent === 'inspect') return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
   if (plan.intent === 'archive' || plan.intent === 'restore') return { status: 'lifecycle', command: plan.intent };
-  const planLimits = await runtimeCheck([plan.goal ?? '', ...(plan.rules ?? []).map(({ description }) => description ?? '')]);
-  if (planLimits) return planLimits;
   if (projectFacts?.archived) return { status: 'failed', reason: 'Restore the archived project before changing it' };
   if (!acceptedPlan && !approvedPlan && (explicitChangeConfirmation === 'required' || (plannedRemoval && projectFacts?.selectedVersionId))) {
     const approvalScope = plannedRemoval ? `你的修改请求为「${originalInstruction}」。` : plan.goal;
-    return { status: 'needs_clarification', question: changeApprovalQuestion(approvalScope, plannedRemoval), approvalPlan: plan };
+    return { status: 'needs_clarification', question: changeApprovalQuestion(approvalScope, plannedRemoval),
+      approvalPlan: { ...plan, runtimeAssessmentVersion } };
   }
   if (baseRepresentation && plan.route === 'source' && !plan.transition) {
     if (conversionAnswer === undefined) {
       await onEvent('generation.conversion_requested', { reason: plan.routeReason, rules: plan.rules.map(({ id, capability }) => ({ id, capability })) });
-      return { status: 'needs_clarification', question: specConversionQuestion, approvalPlan: plan };
+      return { status: 'needs_clarification', question: specConversionQuestion, approvalPlan: { ...plan, runtimeAssessmentVersion } };
     }
     const { digest: priorDigest, ...input } = plan;
     plan = freezeRulePlan({ ...input, transition: 'appspec-to-source' });

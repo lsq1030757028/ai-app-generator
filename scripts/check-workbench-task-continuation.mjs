@@ -6,29 +6,19 @@ import { join } from 'node:path';
 import { MaxTurnsExceededError, ModelBehaviorError } from '@openai/agents';
 import { digest } from '../server/runner/contracts.mjs';
 import { generateApplication, ModelCallCapacityError } from '../server/runner/generate.mjs';
-import { unsupportedAppScope } from '../server/runner/spec-draft.mjs';
+import { runtimeAssessmentVersion } from '../server/runner/runtime-requirements.mjs';
 import { openRepository } from '../server/storage/repository.mjs';
 import { executeRun } from '../server/worker-execution.mjs';
 
-const pythonRequest = '我想要一个能在网页里执行代码的python云端IDE';
-const preflightEvents = [];
-const blocked = await generateApplication({ instruction: pythonRequest,
-  reserve() { throw new Error('Missing runtime must be checked before calling the model'); },
-  onPlan() { throw new Error('Missing runtime must be checked before accepting a plan'); },
-  onEvent(kind, payload) { preflightEvents.push({ kind, payload }); } });
-assert.equal(blocked.code, 'runtime_unsupported');
-assert.match(blocked.reason, /当前预览不提供 Python 运行环境/u);
-assert.equal(preflightEvents.at(-1).kind, 'requirements.adjustment_required');
-for (const text of ['做个只编辑并导出 Python 脚本的工具，不需要执行 Python', '做个报名名单，运行分组筛选', 'An editor without a Python runtime',
-  '做个教程页面，教初学者如何运行 Python 脚本，页面只显示文字和示例代码', '移除运行 Python 脚本的按钮，保留编辑器',
-  '归档这个运行 Python 的项目', '做个用于记录 Python 解释器版本的离线清单', '做个静态页面介绍在浏览器中运行 Python 的原理',
-  'Build a static guide that explains the steps to run Python in a browser']) {
-  assert.equal(unsupportedAppScope([text]).some(({ id }) => id === 'python_execution'), false, text);
-}
-for (const text of ['点击运行后在浏览器内 Python 运行时执行，捕获标准输出与异常',
-  'Build a web IDE that can run user-supplied Python code in the browser']) {
-  assert.equal(unsupportedAppScope([text]).some(({ id }) => id === 'python_execution'), true, text);
-}
+const legacyPlan = { goal: 'Generate an application', cases: [] };
+const needsRecheck = new Error('Read the scope before using an older approval');
+const reachedSave = new Error('Reached the accepted plan callback');
+const testProfile = { credentials: [{ id: 'unused', apiKey: 'not-a-real-key' }] };
+const attemptApproval = (approval) => generateApplication({ instruction: 'Build the project as discussed', modelProfile: testProfile,
+  ...approval, reserve() { throw needsRecheck; }, onPlan() { throw reachedSave; } });
+await assert.rejects(attemptApproval({ approvedPlan: legacyPlan }), (error) => error === needsRecheck);
+await assert.rejects(attemptApproval({ approvedPlan: { ...legacyPlan, runtimeAssessmentVersion } }), (error) => error === reachedSave);
+await assert.rejects(attemptApproval({ acceptedPlan: legacyPlan }), (error) => error === reachedSave);
 
 const directory = mkdtempSync(join(tmpdir(), 'appgen-continuation-'));
 let repository = openRepository(directory);

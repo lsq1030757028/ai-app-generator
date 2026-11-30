@@ -51,6 +51,7 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
     };
     const result = await generate({
       instruction, originalInstruction: job.instruction, baseFiles: baseline.files, previousPlan: baseline.previousPlan,
+      userAnswers: answers.filter(({ confirmedDraft }) => !confirmedDraft).map(({ answer }) => answer),
       projectFacts: baseline.project, acceptedPlan: baseline.plan, approvedPlan, signal,
       modelProfile: repository.models?.runModel(job.id),
       confirmedDraft, priorDraft: latest?.confirmedDraft ? undefined : latest?.draft,

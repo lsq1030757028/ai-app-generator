@@ -12,15 +12,22 @@ const scope = { required: false, requirement: '能制作 PPT', removesFeature: f
   clarificationKind: 'open_ended', applicationIdea: idea, delegateDraft: true,
   countRestoreTargets: [], countIsolation: { names: [], quote: '', selectedQuote: '' } };
 const context = new RunContext();
-const invoke = (tool, data) => tool.invoke(context, JSON.stringify(data));
+const invoke = (tool, data) => tool.invoke(context, JSON.stringify(
+  ['submit_request_scope', 'submit_acceptance_plan'].includes(tool.name) ? { runtimeRequirements: [], ...data } : data));
 const options = [undefined, true, {}, async () => {}];
+const planWithBrowserScope = (runner, input, ...args) => planRequirements({ async run(agent, payload, runOptions) {
+  if (agent.tools[0].name === 'submit_request_scope') {
+    return invoke(agent.tools[0], { ...scope, question: '', applicationIdea: null, delegateDraft: false });
+  }
+  return runner.run(agent, payload, runOptions);
+} }, input, ...args);
 
 const signup = '我想做一个给周末志愿者登记报名的小工具，具体功能还没想好。';
 const signupDelegate = '录入周末活动、按时段报名并显示剩余名额。请先给一份规格让我审阅。';
 const signupRequest = JSON.stringify({ original: signup, clarificationAnswers: [{ question: '周末报名要处理哪些环节？', answer: signupDelegate }] });
 const signupProposal = { goal: '支持登记周末志愿者并查看场次名额', features: ['录入活动日期、班次和名额', '按班次报名和显示剩余名额'],
   assumptions: ['仅当前页面会话使用'], evidence: [{ source: 'user', reference: '周末志愿者登记报名' }, { source: 'capability', reference: 'browser' }] };
-const signupDraft = await planRequirements({ async run({ tools: [tool], instructions }, payload) {
+const signupDraft = await planWithBrowserScope({ async run({ tools: [tool], instructions }, payload) {
   const input = JSON.parse(payload);
   assert.equal(Object.hasOwn(input.capabilityCatalog, 'pptx'), false);
   assert.doesNotMatch(instructions, /PPTX|presentation tool/i);
@@ -46,7 +53,7 @@ await assert.rejects(proposeSpecDraft({ async run({ tools: [tool] }) {
   assert.match(rejected.reason, /has not supplied a business goal/u);
 } }, { originalInstruction: '请给我一份规格。', answers: [] }), /规格草案还未准备好/u);
 const delayedGoal = `做周末志愿者登记报名工具。${signupDelegate}`;
-const startWithoutGoal = await planRequirements({ async run({ tools: [tool] }) {
+const startWithoutGoal = await planWithBrowserScope({ async run({ tools: [tool] }) {
   await invoke(tool, signupProposal);
 } }, { instruction: JSON.stringify({ original: '先给我一份规格，让我确认后再生成。', clarificationAnswers: [{ question: '要解决什么业务？', answer: delayedGoal }] }),
   originalInstruction: '先给我一份规格，让我确认后再生成。' }, ...options);
@@ -72,7 +79,7 @@ const instruction = JSON.stringify({ original, clarificationAnswers: [{ question
 const proposal = { goal: '五分钟团队周报', features: ['编辑标题和要点', '预览并导出 PPTX'],
   assumptions: ['应用数据随刷新重置'], evidence: [{ source: 'user', reference: '每周团队汇报' }, { source: 'capability', reference: 'pptx' },
     { source: 'user', reference: 'PPT工具' }] };
-const draft = await planRequirements({ async run({ tools: [tool] }, payload) {
+const draft = await planWithBrowserScope({ async run({ tools: [tool] }, payload) {
   assert.equal(tool.name, 'submit_spec_draft');
   const input = JSON.parse(payload);
   assert.deepEqual(input.userFacts, [original, delegate]);
@@ -87,7 +94,7 @@ assert.deepEqual(draft.draft.features, proposal.features);
 assert.equal(draft.draft.evidence[0].statement, '每周团队汇报');
 assert.match(draft.draft.evidence[1].statement, /PPTX.*工作台确认/);
 const reviewFirst = '我想做一个PPT工具。请先直接给一份可用初版，我确认后生成。我想编辑文稿标题和每页标题。';
-const reviewFirstResult = await planRequirements({ async run({ tools: [tool] }) {
+const reviewFirstResult = await planWithBrowserScope({ async run({ tools: [tool] }) {
   assert.equal(tool.name, 'submit_spec_draft');
   const result = await invoke(tool, { ...proposal, evidence: [{ source: 'capability', reference: 'pptx' }] });
   assert.equal(result.status, 'recorded');
@@ -109,7 +116,7 @@ assert.equal(specifiedAppend.features[1], '提交追加要求后修改正文颜�
 
 const gameOriginal = '马里奥小游戏';
 const gameIntent = JSON.stringify({ original: gameOriginal, clarificationAnswers: [{ question: '你希望包含哪些玩法？', answer: '按你说的' }] });
-const platformDraft = await planRequirements({ async run({ tools: [tool] }) {
+const platformDraft = await planWithBrowserScope({ async run({ tools: [tool] }) {
   assert.equal(tool.name, 'submit_spec_draft');
   const modelDraft = { goal: '做原创横版跑跳小游戏《云端邮差》', features: ['点击「收集金币」增加计分', '点击「碰障碍」后游戏结束',
     '方向键控制角色移动', '空格使角色跳跃', '增加暂停按钮', '展示游戏操作提示'],
@@ -121,7 +128,7 @@ assert.equal(platformDraft.draft.goal, '制作原创单关横版小游戏《云�
 assert.ok(platformDraft.draft.evidence.some(({ source, statement }) => source === 'judgment' && statement.includes('原创角色')));
 assert.ok(platformDraft.draft.evidence.some(({ source, statement }) => source === 'judgment' && statement.includes('增加暂停按钮')));
 const proposalDefaults = [];
-const fallbackGame = await planRequirements({ async run() { throw new Error('Max turns exceeded'); } },
+const fallbackGame = await planWithBrowserScope({ async run() { throw new Error('Max turns exceeded'); } },
   { instruction: gameOriginal }, undefined, true, {}, async (kind) => proposalDefaults.push(kind));
 assert.equal(fallbackGame.draft.goal, '制作原创单关横版小游戏《风铃峡谷》');
 assert.deepEqual(fallbackGame.draft.features, [platformGameplayFeature]);
@@ -145,7 +152,7 @@ const validGame = { intent: 'change', goal: platformScope.goal, question: '', re
   runtime: 'in-memory', delivery: null, reason: 'Continuous motion and contact are outside the UI catalog.',
   rules: [gameRule], featureCoverage: [{ featureIndex: 0, ruleId: gameRule.id }],
   cases: [{ title: '实际跑跳并通关', ruleId: gameRule.id, steps: [platformGameDelivery] }] };
-const defaultGamePlan = await planRequirements({ async run() { assert.fail('An unchanged approved standard case compiles directly'); } },
+const defaultGamePlan = await planWithBrowserScope({ async run() { assert.fail('An unchanged approved standard case needs no further planning'); } },
   { instruction: gameIntent, originalInstruction: gameOriginal, confirmedDraft: platformScope }, ...options);
 assert.equal(defaultGamePlan.route, 'source');
 assert.deepEqual(defaultGamePlan.cases[0].steps, [platformGameDelivery]);
@@ -228,7 +235,7 @@ const previewOnlyDraft = await proposeSpecDraft({ async run({ tools: [tool] }, p
 } }, { originalInstruction: original, answers: [{ answer: keepEditor }] });
 assert.match(previewOnlyDraft.goal, /预览/u);
 const commandRequest = '为演示稿增加文本指令。正文末尾输入 /style: 中心 对齐，你给一份规格。';
-const commandDraft = await planRequirements({ async run({ tools: [tool] }) {
+const commandDraft = await planWithBrowserScope({ async run({ tools: [tool] }) {
   await invoke(tool, { ...proposal, features: ['正文末尾可用 /style: 中心 调整对齐'],
     evidence: [{ source: 'user', reference: '正文末尾输入 /style: 中心 对齐' }, { source: 'capability', reference: 'browser' }] });
 } }, { instruction: commandRequest }, ...options);
@@ -236,7 +243,7 @@ assert.match(commandDraft.draft.features[0], /\/style: 中心/u);
 
 const revision = '修改为评审用的演示稿，保留导出';
 const revisedRequest = JSON.stringify({ original, clarificationAnswers: [{ question: draft.question, answer: revision }] });
-const revised = await planRequirements({ async run({ tools: [tool] }, payload) {
+const revised = await planWithBrowserScope({ async run({ tools: [tool] }, payload) {
   assert.deepEqual(JSON.parse(payload).priorDraft, draft.draft);
   await invoke(tool, { ...proposal, goal: '评审用演示稿', evidence: [{ source: 'user', reference: revision },
     { source: 'user', reference: 'PPT工具' }, { source: 'judgment', reference: '保留 PPTX，方便会议中使用。' }] });
@@ -253,15 +260,15 @@ assert.deepEqual(mentionedPptxFileNames(['文件名是季度汇报.pptx', '导�
 assert.deepEqual(unsupportedAppScope(['不自动保存，但调用外部 AI 自动写 PPT', '在服务器保存会员账号']).map(({ name }) => name),
   ['外部服务', '应用数据持久化', '账号或多人协作']);
 const externalRequest = '我想要一个可以调用外部 AI 自动写 PPT 并在服务器保存会员账号的工具，你给一份规格';
-const constrained = await planRequirements({ async run({ tools: [tool] }, payload) {
+const constrained = await proposeSpecDraft({ async run({ tools: [tool] }, payload) {
   assert.equal(JSON.parse(payload).unsupportedUserRequests.length, 3);
   const unsafe = await invoke(tool, { ...proposal, goal: '调用外部 AI 自动写 PPT', evidence: [{ source: 'user', reference: externalRequest }] });
   assert.match(JSON.stringify(unsafe), /外部服务/);
   await invoke(tool, { ...proposal, evidence: [{ source: 'user', reference: externalRequest }, { source: 'capability', reference: 'pptx' }] });
-} }, { instruction: externalRequest }, ...options);
-assert.equal(constrained.draft.assumptions.filter((item) => item.includes('当前预览不提供')).length, 3);
-assert.deepEqual(unsupportedAppScope(constrained.draft.assumptions), []);
-const adjusted = await planRequirements({ async run({ tools: [tool] }) {
+} }, { originalInstruction: externalRequest, answers: [] });
+assert.equal(constrained.assumptions.filter((item) => item.includes('当前预览不提供')).length, 3);
+assert.deepEqual(unsupportedAppScope(constrained.assumptions), []);
+const adjusted = await planWithBrowserScope({ async run({ tools: [tool] }) {
   const attempt = await invoke(tool, { ...proposal, features: [...proposal.features, '自动保存正文并在刷新后恢复'],
     assumptions: ['刷新后不会保留用户输入', '通过 HTTP 请求 OpenAI API 生成演示稿'], evidence: [{ source: 'user', reference: original }, { source: 'capability', reference: 'pptx' }] });
   assert.match(JSON.stringify(attempt), /recorded/);

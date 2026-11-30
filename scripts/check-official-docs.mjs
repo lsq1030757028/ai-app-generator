@@ -12,8 +12,11 @@ const fetchPage = async (url, options) => {
 assert.deepEqual(await readOfficialDocs(python, { fetchPage }), {
   status: 'retrieved', source: python, trust: 'external_reference', excerpt: 'Python as a calculator Use numbers and expressions',
 });
+const urlWithTestUserInfo = new URL('https://docs.python.org/');
+urlWithTestUserInfo.username = 'example-user';
+urlWithTestUserInfo.password = 'example-password';
 for (const url of ['http://docs.python.org/3/', 'blob:https://docs.python.org/docs', 'https://docs.python.org:8443/3/', 'https://docs.python.org.invalid/3/',
-  'https://127.0.0.1/', 'https://name:password@docs.python.org/', 'https://docs.python.org/?key=value']) {
+  'https://127.0.0.1/', urlWithTestUserInfo.href, 'https://docs.python.org/?key=value']) {
   assert.equal((await readOfficialDocs(url, { fetchPage: () => assert.fail('Unapproved destination must not receive a request') })).status, 'unsupported_url');
 }
 assert.equal((await readOfficialDocs(python, { fetchPage: async () => Response.json({ unavailable: true }) })).status, 'unavailable');

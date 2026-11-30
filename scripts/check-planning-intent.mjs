@@ -8,7 +8,56 @@ const basePlan = { intent: 'inspect', question: '', goal: '', cases: [], removes
 const appSpecPlan = { ...basePlan, runtime: 'in-memory', delivery: null, reason: '', rules: [] };
 const noCountIsolation = { names: [], quote: '', selectedQuote: '' };
 const invoke = (tool, data) => tool.invoke(new RunContext(), JSON.stringify(
-  tool.name === 'submit_acceptance_plan' ? { plan: data } : data));
+  tool.name === 'submit_acceptance_plan' ? { plan: data, runtimeRequirements: [] }
+    : tool.name === 'submit_request_scope' ? { runtimeRequirements: [], ...data } : data));
+
+const runtimeCases = [
+  ['additional_runtime', '我想要一个能在网页里执行代码的python云端IDE', 'Python 解释器'],
+  ['additional_runtime', '在线编译用户提交的 C++，并返回编译报错', 'C++ 编译器'],
+  ['external_service', '打开页面显示所在城市的实时气温', '实时天气数据'],
+  ['persistent_data', '家庭支出刷新页面后仍然能查到', '跨刷新保存账目'],
+  ['server_execution', '每天零点由服务器执行一次清理', '服务端定时任务'],
+  ['other', '网页自动对 USB 标签机执行打印', 'USB 标签机接入'],
+];
+const baseScope = { required: false, requirement: 'Browser interaction', question: '', removesFeature: false,
+  countRestoreTargets: [], countIsolation: noCountIsolation };
+const runtimeRunner = (requirements, onScope = () => {}) => ({ async run({ tools: [tool] }, payload) {
+  assert.equal(tool.name, 'submit_request_scope', 'Runtime must be checked before any draft or acceptance work');
+  onScope(JSON.parse(payload));
+  const forged = await invoke(tool, { ...baseScope, runtimeRequirements: requirements.map((item) => ({ ...item, quote: 'invented quotation' })) });
+  assert.equal(forged.status, 'rejected');
+  assert.equal((await invoke(tool, { ...baseScope, runtimeRequirements: requirements })).status, 'recorded');
+} });
+for (const [capability, instruction, detail] of runtimeCases) {
+  for (const enableSpecs of [true, false]) {
+    const result = await planRequirements(runtimeRunner([{ capability, certainty: 'required', detail, quote: instruction }]),
+      { instruction: `${instruction}。先给我一份规格。` }, undefined, enableSpecs, {}, async () => {});
+    assert.equal(result.status, 'unsupported');
+    assert.ok(result.reason.includes(detail));
+  }
+}
+const ambiguousRuntime = '做个交通状态看板';
+const clarifyRuntime = await planRequirements(runtimeRunner([{ capability: 'external_service', certainty: 'uncertain',
+  detail: '实时交通接口', quote: ambiguousRuntime }]), { instruction: ambiguousRuntime }, undefined, false, {}, async () => {});
+assert.match(clarifyRuntime.question, /必须实际使用「实时交通接口」/u);
+
+const originalRuntime = '做家庭支出工具';
+const runtimeAnswer = '已确认的规格目标：我要求刷新页面后还能查到所有账目';
+const confirmedRuntime = await planRequirements(runtimeRunner([{ capability: 'persistent_data', certainty: 'required',
+  detail: '账目持久化', quote: runtimeAnswer }], ({ userStatements }) => assert.deepEqual(userStatements, [originalRuntime, runtimeAnswer])), {
+  originalInstruction: originalRuntime,
+  instruction: JSON.stringify({ original: originalRuntime, clarificationAnswers: [{ question: '你希望保存多久？', answer: runtimeAnswer }] }),
+}, undefined, true, {}, async () => {});
+assert.equal(confirmedRuntime.status, 'unsupported');
+
+const recoveredRuntime = await planRequirements({ async run({ tools: [tool] }) {
+  if (tool.name === 'submit_request_scope') return invoke(tool, baseScope);
+  assert.equal(tool.name, 'submit_acceptance_plan');
+  const [capability, quote, detail] = runtimeCases[2];
+  const runtimeRequirements = [{ capability, quote, detail, certainty: 'required' }];
+  assert.equal((await tool.invoke(new RunContext(), JSON.stringify({ plan: basePlan, runtimeRequirements }))).status, 'recorded');
+} }, { instruction: runtimeCases[2][1] }, undefined, false, {}, async () => {});
+assert.equal(recoveredRuntime.status, 'unsupported', 'The acceptance planner must catch a runtime dependency the first reader missed');
 
 const powerPointTitleRequest = 'Create a PPTX exporter. Use Title and Outline fields. Treat each Heading | Description row as a slide, with no cover slide. Use the Title field as the PowerPoint title metadata.';
 const outlineDownloadPlan = { ...appSpecPlan, intent: 'change', goal: 'Export the outline', delivery: 'pptx',
