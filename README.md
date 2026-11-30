@@ -4,6 +4,8 @@
 
 [打开在线 Demo](https://134.175.228.109:8444/) · [在 Linux 上部署](#本机启动)
 
+可以先打开[体验案例](https://134.175.228.109:8444/#examples)，直接操作温度换算和活动准备清单。案例使用示例数据，无需登录或配置模型 Key。登录后进入工作台，配置可用模型即可生成自己的应用。
+
 ## 现在可以做什么
 
 - **从需求到预览。** 在网页工作台创建项目，补充需求，确认功能方案并查看生成进度。项目可以归档或恢复，默认列表只显示进行中的项目。
@@ -164,6 +166,8 @@ APPGEN_OWNER_CODE="$owner_code" APPGEN_REVIEWER_CODE="$reviewer_code" \
 unset owner_code reviewer_code
 APP_GENERATION_INVITES_FILE="$PWD/data/appgen-invites.json" bash scripts/deploy-linux.sh
 ```
+
+邀请配置可选增加一个招聘体验入口。向配置命令提供包含 recruiter 字段的 JSON 即可随初始配置创建。也可以将只含该字段的 JSON 数据通过标准输入传给 node scripts/configure-invites.mjs --add-recruiter <现有配置> <新配置>，再用新文件启动服务。招聘体验使用独立访客工作台。
 
 项目方 Key 保存在固定工作台，退出后重新登录仍可使用。评委 Key 随各自工作台会话到期回收。部署到公网时使用 HTTPS 和独立预览来源。
 

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { apiPrefix, dataDirectory, localEnvironmentModel, previewOrigin, singleIp, webListenPort, webOrigin } from './config.mjs';
 import { checkDeepSeekKey } from './model-provider.mjs';
 import { loadInvites } from './invite-access.mjs';
+import { listPublicExamples } from './public-examples.mjs';
 import { digest } from './runner/contracts.mjs';
 import { CommandError, openRepository } from './storage/repository.mjs';
 
@@ -64,7 +65,7 @@ server.addHook('onRequest', async (request, reply) => {
     throw new CommandError(403, 'Invalid request origin');
   }
   reply.header('Cache-Control', 'no-store');
-  if (route === `${apiPrefix}/access`) return;
+  if (route === `${apiPrefix}/access` || route === `${apiPrefix}/examples`) return;
   request.inviteToken = invites ? tokenFrom(request) : undefined;
   let session = invites ? repository.inviteSession(request.inviteToken)?.owner_id
     : request.headers.cookie?.match(/(?:^|;\s*)app_session=([a-f0-9-]+)(?:;|$)/)?.[1];
@@ -82,6 +83,7 @@ server.addHook('onRequest', async (request, reply) => {
 });
 
 const accessState = (owner) => ({ required: Boolean(invites), workspace: owner ? workspaceEpoch(owner) : null });
+server.get(`${apiPrefix}/examples`, () => ({ examples: listPublicExamples(previewOrigin.origin) }));
 server.get(`${apiPrefix}/access`, (request) => accessState(invites && repository.inviteSession(tokenFrom(request))?.owner_id));
 server.post(`${apiPrefix}/access`, async (request, reply) => {
   if (!invites) return accessState();

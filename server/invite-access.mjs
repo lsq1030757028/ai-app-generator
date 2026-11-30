@@ -16,15 +16,16 @@ export async function hashInvite(code) {
 export function loadInvites(path) {
   if (!path) return null;
   const records = JSON.parse(readFileSync(path, 'utf8'));
-  if (!roles.every((role) => /^[0-9a-f]{32}$/u.test(records?.[role]?.salt ?? '') &&
+  const configuredRoles = records && Object.hasOwn(records, 'recruiter') ? [...roles, 'recruiter'] : roles;
+  if (!configuredRoles.every((role) => /^[0-9a-f]{32}$/u.test(records?.[role]?.salt ?? '') &&
       /^[0-9a-f]{64}$/u.test(records?.[role]?.digest ?? ''))) {
     throw new Error('Invitation settings are invalid');
   }
   return async (code) => {
-    const matches = await Promise.all(roles.map(async (role) => {
+    const matches = await Promise.all(configuredRoles.map(async (role) => {
       const { salt, digest } = records[role];
       return timingSafeEqual(await derive(code, salt, 32), Buffer.from(digest, 'hex'));
     }));
-    return matches[0] ? 'owner' : matches[1] ? 'reviewer' : null;
+    return configuredRoles[matches.indexOf(true)] ?? null;
   };
 }

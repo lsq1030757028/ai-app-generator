@@ -3,6 +3,7 @@ import { dataDirectory, previewListenPort, previewOrigin, singleIp, webOrigin } 
 import { previewAsset, readyFile } from './runner/preview-entry.mjs';
 import { mediaTypes } from './runner/preview-policy.mjs';
 import { openRepository } from './storage/repository.mjs';
+import { publicExampleArtifact } from './public-examples.mjs';
 
 const repository = openRepository(dataDirectory);
 const server = Fastify({ logger: false });
@@ -25,7 +26,7 @@ server.get('/p/:ticket/:filename', async (request, reply) => {
     return reply.code(404).send();
   }
   if (request.method === 'HEAD' && filename !== 'index.html') return reply.code(404).send();
-  const { artifact, readinessToken } = repository.ticketArtifact(ticket, { includeReadiness: true });
+  const { artifact, readinessToken } = publicExampleArtifact(ticket) ?? repository.ticketArtifact(ticket, { includeReadiness: true });
   const entry = previewAsset(artifact, filename,
     { previewOrigin: previewOrigin.origin, parentOrigin: webOrigin.origin, token: readinessToken });
   if (!entry) return reply.code(404).send();

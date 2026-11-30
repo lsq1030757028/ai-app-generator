@@ -40,6 +40,7 @@ export function openRepository(directory, now = Date.now) {
   mkdirSync(directory, { recursive: true });
   const db = new DatabaseSync(join(directory, 'metadata.sqlite'));
   db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./recruiter-invites.sql', import.meta.url), 'utf8'));
   const objects = openObjects(join(directory, 'objects'));
   const get = (sql, ...params) => db.prepare(sql).get(...params);
   const all = (sql, ...params) => db.prepare(sql).all(...params);
@@ -220,18 +221,23 @@ export function openRepository(directory, now = Date.now) {
     },
     openInvite(role, previousToken) {
       return transaction(() => {
-        const previous = previousToken && get('SELECT owner_id,role FROM invite_sessions WHERE token=? AND expires_at>?', previousToken, now());
+        const recruiting = role === 'recruiter';
+        const sessionRole = recruiting ? 'reviewer' : role;
+        const previous = previousToken && get(
+          'SELECT owner_id, role, EXISTS(SELECT 1 FROM recruiter_invite_sessions WHERE token=s.token) AS recruiter FROM invite_sessions s WHERE token=? AND expires_at>?',
+          previousToken, now());
         run('DELETE FROM invite_sessions WHERE expires_at<=? OR token=?', now(), previousToken ?? null);
         let owner = role === 'owner' ? get('SELECT owner_id FROM invite_owner WHERE singleton=1')?.owner_id
-          : previous?.role === 'reviewer' ? previous.owner_id : null;
+          : previous?.role === 'reviewer' && Boolean(previous.recruiter) === recruiting ? previous.owner_id : null;
         const end = now() + sessionLifetime;
         if (!owner) {
           owner = randomUUID();
           run('INSERT INTO sessions VALUES (?,?)', owner, role === 'owner' ? Number.MAX_SAFE_INTEGER : end);
           if (role === 'owner') run('INSERT INTO invite_owner VALUES (1,?)', owner);
-        } else if (role === 'reviewer') run('UPDATE sessions SET expires_at=? WHERE id=?', end, owner);
+        } else if (sessionRole === 'reviewer') run('UPDATE sessions SET expires_at=? WHERE id=?', end, owner);
         const token = randomUUID();
-        run('INSERT INTO invite_sessions VALUES (?,?,?,?)', token, owner, role, end);
+        run('INSERT INTO invite_sessions VALUES (?,?,?,?)', token, owner, sessionRole, end);
+        if (recruiting) run('INSERT INTO recruiter_invite_sessions VALUES (?)', token);
         return { token, owner };
       });
     },

@@ -1540,6 +1540,7 @@ function Workspace({ access }) {
   return <div className="app">
     <header className="masthead">
       <div className="mark" aria-hidden="true">✦</div><h1>AI 应用生成器</h1><span className="local-status">本机运行</span>
+      <a className="secondary examples-link" href="#examples" data-examples-entry>体验案例</a>
       <ModelSettings key={workspaceEpoch} workspaceEpoch={workspaceEpoch} api={api} ref={modelSettings}
         onProjectReadiness={access ? setModelReady : undefined} />
       {access && <button type="button" className="secondary" onClick={access.logout} disabled={access.busy}>退出工作台</button>}
@@ -1578,7 +1579,8 @@ function Workspace({ access }) {
               <h2 id="project-model-title">{modelReady === null ? '暂时无法确认模型设置' : '先配置模型，再新建项目'}</h2>
               {modelReady === undefined ? <p role="status">正在读取模型设置…</p>
                 : <><p>添加 DeepSeek API Key，检测连接后选择一个可用模型并设为默认。</p>
-                  <button type="button" onClick={() => modelSettings.current?.open()}>配置 API Key 和模型</button></>}
+                  <button type="button" onClick={() => modelSettings.current?.open()}>配置 API Key 和模型</button>
+                  <a className="secondary examples-link" href="#examples">先试玩案例</a></>}
             </section>}
             {(createAllowed || pendingCreation) && <ProjectStart initial={initial} create={create} check={checkCreate} close={creating && !initial ? () => selectProject(visibleSelection) : null} workspaceEpoch={workspaceEpoch}
               pending={pendingCreation} setPending={setPendingCreation} draftName={draftName} saveDraftName={saveDraftName} clearCreatedName={clearCreatedName} createAllowed={createAllowed} />}

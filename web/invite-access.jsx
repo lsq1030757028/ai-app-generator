@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { Examples } from './examples.jsx';
 
 export function InviteAccess({ api, renderWorkspace }) {
   const [access, setAccess] = useState(null);
   const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [showExamples, setShowExamples] = useState(() => window.location.hash === '#examples');
 
   async function load() {
     setChecking(true);
@@ -15,6 +17,17 @@ export function InviteAccess({ api, renderWorkspace }) {
   }
 
   useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    function navigate(event) {
+      const open = window.location.hash === '#examples';
+      setShowExamples(open);
+      if (!open && new URL(event.oldURL).hash === '#examples') {
+        requestAnimationFrame(() => document.querySelector('[data-examples-entry]')?.focus());
+      }
+    }
+    window.addEventListener('hashchange', navigate);
+    return () => window.removeEventListener('hashchange', navigate);
+  }, []);
 
   async function login(event) {
     event.preventDefault();
@@ -47,20 +60,26 @@ export function InviteAccess({ api, renderWorkspace }) {
     }
   }
 
-  if (access && (!access.required || access.workspace)) {
-    return renderWorkspace(access.workspace, access.required && { logout, busy, notice });
-  }
-
-  return <main className="invite-page">
-    <section className="start-card invite-card" aria-labelledby="invite-title">
-      <div className="mark" aria-hidden="true">✦</div>
-      <h1 id="invite-title">AI 应用生成器</h1>
-      {checking ? <p role="status">正在连接工作台…</p> : access ? <form onSubmit={login}>
-        <label htmlFor="invite-code">邀请码</label>
-        <input id="invite-code" name="code" type="password" autoComplete="off" autoFocus required maxLength={128} aria-describedby={notice ? 'invite-notice' : undefined} />
-        <button type="submit" disabled={busy}>{busy ? '正在登录…' : '进入工作台'}</button>
-      </form> : <button type="button" onClick={load}>重新连接</button>}
-      {notice && <p id="invite-notice" className="error" role="alert">{notice}</p>}
-    </section>
-  </main>;
+  const signedIn = Boolean(access && (!access.required || access.workspace));
+  return <>
+    <div id="workbench" hidden={showExamples}>
+      {signedIn ? renderWorkspace(access.workspace, access.required && { logout, busy, notice }) : <main className="invite-page">
+        <section className="start-card invite-card" aria-labelledby="invite-title">
+          <div className="mark" aria-hidden="true">✦</div>
+          <h1 id="invite-title">AI 应用生成器</h1>
+          {checking ? <p role="status">正在连接工作台…</p> : access ? <form onSubmit={login}>
+            <label htmlFor="invite-code">邀请码</label>
+            <input id="invite-code" name="code" type="password" autoComplete="off" autoFocus={!showExamples} required maxLength={128} aria-describedby={notice ? 'invite-notice' : undefined} />
+            <button type="submit" disabled={busy}>{busy ? '正在登录…' : '进入工作台'}</button>
+          </form> : <button type="button" onClick={load}>重新连接</button>}
+          {notice && <p id="invite-notice" className="error" role="alert">{notice}</p>}
+          <div className="invite-examples">
+            <a className="secondary examples-link" href="#examples" data-examples-entry>体验案例</a>
+            <p>无需登录或配置 API Key</p>
+          </div>
+        </section>
+      </main>}
+    </div>
+    {showExamples && <Examples api={api} signedIn={signedIn} />}
+  </>;
 }
