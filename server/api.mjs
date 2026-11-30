@@ -167,7 +167,8 @@ server.get(`${apiPrefix}/projects/:id/run-requests/:requestId`, (request) => {
 });
 server.get(`${apiPrefix}/runs/:id`, (request) => {
   const { run, events, draft } = repository.runSnapshot(request.appSession, request.params.id);
-  return { ...viewRun(run), events, ...(draft ? { draft } : {}) };
+  const failure = run.status === 'failed' ? events.findLast(({ kind }) => kind === 'run.failed')?.payload : undefined;
+  return { ...viewRun(run), events, ...(failure ? { failure } : {}), ...(draft ? { draft } : {}) };
 });
 server.post(`${apiPrefix}/runs/:id/draft-preview-ticket`, (request) => {
   const artifactDigest = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(request.query.artifactDigest);

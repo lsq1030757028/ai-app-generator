@@ -48,6 +48,7 @@ async function fixture(req, res, next) {
     return res.end('<!doctype html><html lang="zh-CN"><label>保留的编辑内容<input></label></html>');
   }
   if (!path.startsWith('/api/')) return next();
+  if (path === '/api/access') return reply(res, { required: false, workspace: null });
   if (path === '/api/session') return reply(res, { epoch: 'fixture-epoch' });
   if (path === '/api/projects') return reply(res, [project]);
   if (path === `/api/projects/${projectId}`) return reply(res, { ...project, activeRun: run.status === 'succeeded' ? null : run.id,
@@ -98,7 +99,7 @@ const server = await createServer({ configFile: false, cacheDir: await mkdtemp(j
 await server.listen();
 let browser;
 try {
-  browser = await chromium.launch({ channel: 'chrome' });
+  browser = await chromium.launch({ channel: 'chrome', headless: true });
   const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
   await page.goto('http://127.0.0.1:4693/');
   const input = page.getByRole('textbox', { name: '澄清答复' });
@@ -238,9 +239,10 @@ try {
     { title: '保存后更新列表', passed: true },
     { title: '导出的文件保留每页正文', passed: false, error: 'Internal browser fixture' },
   ] });
-  addEvent('run.failed', { reason: 'Acceptance planning did not produce a valid test plan.' });
+  run.failure = { code: 'acceptance_plan_invalid', reason: 'Fixture message resembles a build failure.' };
+  addEvent('run.failed', run.failure);
   await page.reload();
-  await page.getByRole('heading', { name: '验收条件还未准备好', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '验收条件未通过校验', exact: true }).waitFor();
   await page.getByRole('button', { name: '编辑保留的需求', exact: true }).waitFor();
   assert.equal(await page.getByText('暂未确认执行中间文件的保存位置。', { exact: false }).count(), 0);
   const history = page.locator('details.run-history').first();
@@ -256,12 +258,19 @@ try {
   assert.match(historyText, /1\/2 条检查通过/u);
   assert.match(historyText, /导出的文件保留每页正文/u);
   run.events.pop();
-  const alternative = '应用数据刷新后会重置，可以把结果导出。';
-  addEvent('run.failed', { reason: `应用运行环境暂不支持该需求。${alternative}` });
+  run.failure = { code: 'runtime_unsupported', reason: 'Fixture message without a known phrase', missingCapabilities: [
+    { capability: 'persistent_data', detail: '账目跨刷新可见', quote: '保存账目', limitation: '应用数据刷新后会重置。' },
+    { capability: 'external_service', detail: '实时汇率接口', quote: '读取汇率', limitation: '当前预览无法连接外部服务。' },
+  ] };
+  addEvent('run.failed', run.failure);
   await page.reload();
   await page.getByRole('heading', { name: '当前应用环境暂不支持这项需求', exact: true }).waitFor();
-  await page.getByText(alternative, { exact: true }).waitFor();
+  const missing = page.getByRole('list', { name: '缺少的运行能力' });
+  assert.deepEqual(await missing.getByRole('listitem').allTextContents(), [
+    '账目跨刷新可见 应用数据刷新后会重置。', '实时汇率接口 当前预览无法连接外部服务。',
+  ]);
   run.events.pop();
+  delete run.failure;
   const fileNameAdvice = 'PPTX 导出使用一个固定的 ASCII 文件名，可用 presentation.pptx。文稿标题仍可使用中文。';
   addEvent('requirements.adjustment_required', { category: 'verification_limit', summary: fileNameAdvice });
   addEvent('run.failed', { reason: fileNameAdvice });

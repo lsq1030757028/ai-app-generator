@@ -11,6 +11,7 @@ const runtimeCapabilities = {
   user_accounts: { description: 'Accounts, login, access control or multi-user synchronization in the generated app.', unavailable: '当前应用预览没有账号、权限或多人同步服务。' },
   server_execution: { description: 'A server process, background job, or execution outside the browser.', unavailable: '当前应用预览没有服务端任务或代码执行环境。' },
   additional_runtime: { description: 'An interpreter, compiler, native tool or package that the current browser bundle must acquire or run.', unavailable: '当前应用预览没有这项额外的运行环境。' },
+  dynamic_pptx_filename: { description: 'A PPTX download file name that changes based on app data or user input.', unavailable: '当前应用预览的 PPTX 导出只使用固定文件名。' },
   other: { description: 'A concrete runtime, device or delivery dependency beyond the listed capabilities.', unavailable: '当前应用预览没有提供这项运行能力。' },
 };
 
@@ -36,12 +37,17 @@ export function assessRuntimeRequirements(requirements, statements) {
   const missing = requirements.filter(({ capability }) => !runtimeCapabilities[capability].available);
   const required = missing.filter(({ certainty }) => certainty === 'required');
   if (required.length) {
-    const reasons = [...new Set(required.map(({ capability, detail }) => `需要「${detail}」。${runtimeCapabilities[capability].unavailable}`))];
-    return { status: 'unsupported', reason: reasons.join(' ') };
+    const missingCapabilities = required.map(({ capability, detail, quote }) => missingRuntimeCapability(capability, detail, quote));
+    const reasons = [...new Set(missingCapabilities.map(({ detail, limitation }) => `需要「${detail}」。${limitation}`))];
+    return { status: 'unsupported', reason: reasons.join(' '), missingCapabilities };
   }
   if (missing.length) {
     const alternatives = [...new Set(missing.map(({ detail }) => `「${detail}」`))].join('、');
     return { question: `这个应用必须实际使用${alternatives}吗？如果可以只在当前页面处理输入，请说明可接受的做法，我会按确认后的范围生成。` };
   }
   return {};
+}
+
+export function missingRuntimeCapability(capability, detail, quote = null, limitation = runtimeCapabilities[capability].unavailable) {
+  return { capability, detail, quote, limitation };
 }

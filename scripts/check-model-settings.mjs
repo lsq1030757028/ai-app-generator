@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ModelBehaviorError } from '@openai/agents';
-import { checkDeepSeekKey, isIncompleteModelResponse, modelProviderFor } from '../server/model-provider.mjs';
+import { ModelBehaviorError, withTrace } from '@openai/agents';
+import { checkDeepSeekKey, DeepSeekResponsesModel, isIncompleteModelResponse, modelProviderFor } from '../server/model-provider.mjs';
+import { RunFailure } from '../server/runner/run-failure.mjs';
 import { openRepository } from '../server/storage/repository.mjs';
 
 const directory = mkdtempSync(join(tmpdir(), 'appgen-model-settings-'));
@@ -81,14 +82,34 @@ const providerError = modelProviderFor(profile, null, () => ({
 const safeError = (error) => error.message === '模型服务请求失败。可检测 Key 连通性后重试。' && !error.cause;
 await assert.rejects(providerError.getResponse({}), safeError);
 await assert.rejects(providerError.getStreamedResponse({}).next(), safeError);
-const interruption = Object.assign(new ModelBehaviorError(
-  'OpenAI Responses request ended with unsuccessful terminal state "response.incomplete".'),
+const interruption = Object.assign(new RunFailure('model_incomplete', 'Fixture provider stopped while reading model output'),
 { unsafeToReplay: true, responseStarted: true, cause: new Error(sampleB) });
 const interruptedProvider = modelProviderFor(profile, null, () => ({
   getModel: () => ({ async *getStreamedResponse() { throw interruption; } }),
 })).getModel();
 await assert.rejects(interruptedProvider.getStreamedResponse({}).next(), (error) =>
   isIncompleteModelResponse(error) && error !== interruption && error.unsafeToReplay && error.responseStarted && !error.cause);
+assert.equal(isIncompleteModelResponse(new ModelBehaviorError('response.incomplete')), false);
+const request = { input: 'fixture', modelSettings: {}, tracing: false };
+const connectedProfile = { credentials: [{ id: 'test', apiKey: sampleB }], mark() {} };
+for (const status of ['incomplete', 'failed', 'completed']) {
+  const model = new DeepSeekResponsesModel({ baseURL: 'https://api.deepseek.com' }, 'fixture-model');
+  model._fetchResponse = async (_request, streaming) => {
+    if (streaming) return (async function* () {
+      yield { type: 'response.' + status, ...(status !== 'completed' ? { response: { status } } : {}) };
+    })();
+    return { status };
+  };
+  const adapted = modelProviderFor(connectedProfile, null, () => ({ getModel: () => model })).getModel();
+  const code = status === 'incomplete' ? 'model_incomplete' : 'model_request_failed';
+  await assert.rejects(async () => {
+    for await (const event of adapted.getStreamedResponse(request)) assert.ok(event);
+  }, { code, unsafeToReplay: true, responseStarted: true });
+  if (status !== 'completed') {
+    await assert.rejects(withTrace('Provider terminal fixture', () => adapted.getResponse(request), { disabled: true }),
+      { code, unsafeToReplay: true, responseStarted: true });
+  }
+}
 repository.models.remove(first, a);
 assert.deepEqual(repository.models.runModel(job.id).credentials.map(({ id }) => id), [b]);
 repository.models.remove(first, b);

@@ -1,7 +1,9 @@
 import { MaxTurnsExceededError } from '@openai/agents';
-import { generateApplication, isIncompleteModelResponse, ModelCallCapacityError } from './runner/generate.mjs';
+import { generateApplication } from './runner/generate.mjs';
+import { isIncompleteModelResponse } from './model-provider.mjs';
 import { resolveJobToolchain } from './runner/isolation.mjs';
 import { changeConfirmationPrefix, confirmsChange, specConversionQuestion } from './runner/contracts.mjs';
+import { ModelCallCapacityError, RunFailure } from './runner/run-failure.mjs';
 
 function answerText({ answer, confirmedDraft }) {
   if (!confirmedDraft) return answer;
@@ -10,7 +12,7 @@ function answerText({ answer, confirmedDraft }) {
 }
 
 const unfinished = '应用尚未达到可交付条件。你的需求和已有版本仍保留，可以检查过程记录并继续调整。';
-const resourceLimit = /budget|Max turns/i;
+const internalFailure = '生成任务遇到内部异常。原需求和已有版本已保留。';
 
 export async function executeRun(job, { repository, dailyLimit, lifetime, generate = generateApplication }) {
   const epoch = job.lease_epoch;
@@ -23,11 +25,11 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       interrupted.abort();
     }
   }, 2500);
-  const fail = (reason, code) => {
-    if (resourceLimit.test(reason)) {
-      repository.event(job.id, epoch, 'run.execution_stopped', { category: 'resource_limit' });
-      repository.fail(job.id, epoch, unfinished, code ?? 'resource_limit');
-    } else repository.fail(job.id, epoch, reason, code);
+  const fail = (reason, code = 'internal_error', missingCapabilities) => {
+    if (code === 'resource_limit' || code === 'model_incomplete') {
+      repository.event(job.id, epoch, 'run.execution_stopped', { category: code });
+    }
+    repository.fail(job.id, epoch, code === 'resource_limit' ? unfinished : reason || internalFailure, code, missingCapabilities);
   };
   try {
     const baseline = repository.baseline(job);
@@ -68,7 +70,13 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       checkpointSpec: (checkpoint) => repository.checkpointAppSpec(job.id, epoch, checkpoint),
       reserve: (item) => repository.reserve(job.id, epoch, item, dailyLimit),
       onPlan: async (plan) => {
-        const toolchain = await resolveJobToolchain(baseline.toolchain, { signal });
+        let toolchain;
+        try {
+          toolchain = await resolveJobToolchain(baseline.toolchain, { signal });
+        } catch {
+          signal.throwIfAborted();
+          throw new RunFailure('build_environment_unavailable', '暂时无法启动构建环境。需求已保留，可以重试。');
+        }
         repository.savePlan(job.id, epoch, plan, toolchain);
         return toolchain;
       },
@@ -87,14 +95,19 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       repository.requestClarification(job.id, epoch, result.question, result.approvalPlan, { suggestion: result.suggestion, draft: result.draft });
     } else if (result.status === 'ready') {
       onEvent('run.progress', { phase: 'delivery', state: 'started' });
-      repository.commit(job.id, epoch, result);
+      try {
+        repository.commit(job.id, epoch, result);
+      } catch (error) {
+        throw new RunFailure(error.statusCode === 409 ? 'delivery_conflict' : 'delivery_failed',
+          error.statusCode === 409 ? '交付时项目或运行状态发生变化，请重新核对版本。' : '应用已生成，保存交付版本失败。');
+      }
     } else if (result.status === 'source_unverified') {
       if (!repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit, { verificationGrowthOnly: true })) {
-        repository.fail(job.id, epoch, unfinished, result.code ?? 'verification_failed');
+        fail(unfinished, result.code ?? 'verification_failed');
       }
     } else if (result.status === 'inspected' || result.status === 'lifecycle') {
       repository.finishWithoutVersion(job.id, epoch, result);
-    } else fail(result.reason, result.code);
+    } else fail(result.reason, result.code, result.missingCapabilities);
   } catch (error) {
     if (!lifetime.aborted && !interrupted.signal.aborted) {
       try {
@@ -104,18 +117,15 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
         }
         if (isIncompleteModelResponse(error)) {
           if (repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit, { incompleteAfterModelCalls: job.used_model_calls })) return;
-          repository.event(job.id, epoch, 'run.execution_stopped', { category: 'model_incomplete' });
-          repository.fail(job.id, epoch, '模型响应在生成过程中中断。已保留原需求和当前可用版本。', 'model_incomplete');
+          fail('模型响应在生成过程中中断。已保留原需求和当前可用版本。', 'model_incomplete');
           return;
         }
         if ((error instanceof MaxTurnsExceededError || signal.aborted) &&
           repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit)) return;
-        const reason = signal.aborted ? 'Run exceeded its time budget' : typeof error.status === 'number'
-          ? '模型服务请求失败。请在模型设置中检测 Key 后重试。'
-          : String(error.message).replace(/\bsk-[\w-]{6,}/gu, '[redacted]').slice(0, 280);
-        const code = error instanceof ModelCallCapacityError ? 'resource_limit' : signal.aborted ? 'timeout'
-          : error instanceof MaxTurnsExceededError ? 'resource_limit' : typeof error.status === 'number' ? 'model_request_failed' : undefined;
-        fail(reason, code);
+        if (signal.aborted) fail('本轮运行超时。已保留需求和运行进展。', 'timeout');
+        else if (error instanceof MaxTurnsExceededError) fail(unfinished, 'resource_limit');
+        else if (error instanceof RunFailure) fail(error.message, error.code);
+        else fail(internalFailure, 'internal_error');
       } catch (storageError) {
         if (storageError.statusCode !== 409) throw storageError;
       }

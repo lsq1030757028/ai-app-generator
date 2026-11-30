@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { RunContext } from '@openai/agents';
+import { MaxTurnsExceededError, RunContext } from '@openai/agents';
 import { planRequirements } from '../server/runner/generate.mjs';
 import { changeApprovalQuestion } from '../server/runner/contracts.mjs';
+import { RunFailure } from '../server/runner/run-failure.mjs';
 
 const question = 'Which direction should the converter use?';
 const basePlan = { intent: 'inspect', question: '', goal: '', cases: [], removesFeature: false, removalImpact: '' };
@@ -22,6 +23,7 @@ const runtimeCases = [
 const baseScope = { required: false, requirement: 'Browser interaction', question: '', removesFeature: false,
   countRestoreTargets: [], countIsolation: noCountIsolation };
 const runtimeRunner = (requirements, onScope = () => {}) => ({ async run({ tools: [tool] }, payload) {
+  if (tool.name === 'submit_runtime_review') return invoke(tool, { runtimeRequirements: requirements });
   assert.equal(tool.name, 'submit_request_scope', 'Runtime must be checked before any draft or acceptance work');
   onScope(JSON.parse(payload));
   const forged = await invoke(tool, { ...baseScope, runtimeRequirements: requirements.map((item) => ({ ...item, quote: 'invented quotation' })) });
@@ -34,6 +36,7 @@ for (const [capability, instruction, detail] of runtimeCases) {
       { instruction: `${instruction}。先给我一份规格。` }, undefined, enableSpecs, {}, async () => {});
     assert.equal(result.status, 'unsupported');
     assert.ok(result.reason.includes(detail));
+    assert.deepEqual(result.missingCapabilities.map(({ capability, detail, quote }) => [capability, detail, quote]), [[capability, detail, instruction]]);
   }
 }
 const ambiguousRuntime = '做个交通状态看板';
@@ -52,12 +55,42 @@ assert.equal(confirmedRuntime.status, 'unsupported');
 
 const recoveredRuntime = await planRequirements({ async run({ tools: [tool] }) {
   if (tool.name === 'submit_request_scope') return invoke(tool, baseScope);
-  assert.equal(tool.name, 'submit_acceptance_plan');
   const [capability, quote, detail] = runtimeCases[2];
   const runtimeRequirements = [{ capability, quote, detail, certainty: 'required' }];
+  if (tool.name === 'submit_runtime_review') return invoke(tool, { runtimeRequirements });
+  assert.equal(tool.name, 'submit_acceptance_plan');
   assert.equal((await tool.invoke(new RunContext(), JSON.stringify({ plan: basePlan, runtimeRequirements }))).status, 'recorded');
 } }, { instruction: runtimeCases[2][1] }, undefined, false, {}, async () => {});
 assert.equal(recoveredRuntime.status, 'unsupported', 'The acceptance planner must catch a runtime dependency the first reader missed');
+assert.equal(recoveredRuntime.missingCapabilities[0].capability, 'external_service');
+const referenceOnly = '展示如何编译代码的示例和说明，离线按主题筛选。页面本身不编译代码。';
+const noFalseDependency = await planRequirements({ async run({ tools: [tool] }) {
+  if (tool.name === 'submit_request_scope') return invoke(tool, { ...baseScope,
+    runtimeRequirements: [{ capability: 'additional_runtime', detail: 'Offline browser UI', quote: '离线按主题筛选', certainty: 'required' }] });
+  if (tool.name === 'submit_runtime_review') return invoke(tool, { runtimeRequirements: [] });
+  assert.equal(tool.name, 'submit_acceptance_plan');
+  await invoke(tool, basePlan);
+} }, { instruction: referenceOnly }, undefined, false, {}, async () => {});
+assert.deepEqual(noFalseDependency, { intent: 'inspect' });
+
+const withoutPlan = { async run({ tools: [tool] }) {
+  if (tool.name === 'submit_request_scope') return invoke(tool, baseScope);
+} };
+await assert.rejects(planRequirements(withoutPlan, { instruction: 'Build a counter.' }, undefined, true, {}, async () => {}),
+  { code: 'acceptance_plan_missing' });
+const withRejectedPlan = { async run({ tools: [tool] }) {
+  if (tool.name === 'submit_request_scope') return invoke(tool, baseScope);
+  await invoke(tool, {});
+} };
+await assert.rejects(planRequirements(withRejectedPlan, { instruction: 'Build a counter.' }, undefined, true, {}, async () => {}),
+  { code: 'acceptance_plan_invalid' });
+const ungroundedRuntime = { async run({ tools: [tool] }) {
+  if (tool.name === 'submit_request_scope') return invoke(tool, baseScope);
+  const response = await invoke(tool, { ...appSpecPlan, intent: 'change', runtime: 'external', reason: 'Requires a weather API' });
+  assert.match(response.message, /backed by runtimeRequirements/);
+} };
+await assert.rejects(planRequirements(ungroundedRuntime, { instruction: 'Build a counter.' }, undefined, true, {}, async () => {}),
+  { code: 'acceptance_plan_invalid' });
 
 const powerPointTitleRequest = 'Create a PPTX exporter. Use Title and Outline fields. Treat each Heading | Description row as a slide, with no cover slide. Use the Title field as the PowerPoint title metadata.';
 const outlineDownloadPlan = { ...appSpecPlan, intent: 'change', goal: 'Export the outline', delivery: 'pptx',
@@ -131,7 +164,7 @@ async function plan(enableSpecs, instruction, clarification, intent = 'inspect',
     async run(agent) {
       const [tool] = agent.tools;
       calls.push(tool.name);
-      if (initialReply === 'turn-limit' && calls.length === 2) throw new Error('Max turns (4) exceeded');
+      if (initialReply === 'turn-limit' && calls.length === 2) throw new MaxTurnsExceededError('Fixture stopped before a tool result');
       if (initialReply === 'plain-text' && calls.length === 2) return;
       const proposal = { ...(enableSpecs ? appSpecPlan : basePlan), intent };
       const data = tool.name === 'submit_request_scope'
@@ -480,14 +513,14 @@ assert.equal((await planRequirements(checklistIntent, { instruction: `Build a ch
   undefined, false, {}, async () => {})).goal, checklistPlan.goal);
 let scopeCalls = 0;
 const recoverScope = { async run(agent) {
-  if (agent.tools[0].name === 'submit_request_scope' && ++scopeCalls === 1) throw new Error('Max turns (3) exceeded');
+  if (agent.tools[0].name === 'submit_request_scope' && ++scopeCalls === 1) throw new MaxTurnsExceededError('Fixture stopped before a tool result');
   await checklistIntent.run(agent);
 } };
 assert.equal((await planRequirements(recoverScope, { instruction: `Build a checklist with two items. ${clearingEvidence}` },
   undefined, false, {}, async () => {})).goal, checklistPlan.goal);
 assert.equal(scopeCalls, 2);
-await assert.rejects(planRequirements({ async run() { throw new Error('response.incomplete'); } },
-  { instruction: 'Build a checklist.' }, undefined, false, {}, async () => {}), /模型暂未完成需求核对/);
+await assert.rejects(planRequirements({ async run() { throw new RunFailure('model_incomplete', 'Fixture transport stopped'); } },
+  { instruction: 'Build a checklist.' }, undefined, false, {}, async () => {}), { code: 'requirements_analysis_failed' });
 
 const nineNames = ['Packing', 'Shopping', 'Chores', 'Office', 'Travel', 'Sports', 'Study', 'Kitchen', 'Garden'];
 const isolateQuote = 'An action must keep every other list unchanged.';
@@ -929,7 +962,7 @@ qualifierAssessment = 'unclear';
 assert.match((await planRequirements(actualSubset, { instruction: `Build two checklists. ${selectiveForward} ${directShoppingEffect} Consider it only when compact mode is on.` },
   undefined, false, {}, async () => {})).question, /只控制显示/);
 const incompletePeers = { async run(agent) {
-  if (agent.tools[0].name === 'record_independent_count_peers') throw new Error('response.incomplete');
+  if (agent.tools[0].name === 'record_independent_count_peers') throw new RunFailure('model_incomplete', 'Fixture transport stopped');
   await actualSubset.run(agent);
 } };
 await assert.rejects(planRequirements(incompletePeers, directedRequest, undefined, false, {}, async () => {}),

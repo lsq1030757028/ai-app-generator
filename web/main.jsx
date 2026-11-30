@@ -18,7 +18,6 @@ const projectDraftKey = (id) => `${projectDraftPrefix}${id}`;
 const instructionBaseKey = 'instruction:base';
 const instructionRunKey = 'instruction:accepted-run';
 const proposalFieldLabels = { goal: '目标', features: '主要功能', assumptions: '默认假设' };
-const unsupportedFailurePrefix = '应用运行环境暂不支持该需求。';
 const busy = (run) => ['queued', 'running', 'waiting_for_user'].includes(run?.status);
 const statusLabels = { queued: '等待执行', running: '生成中', waiting_for_user: '需要你的回答', succeeded: '运行已结束', failed: '本次运行未完成', cancelled: '本次运行已取消', paused: '任务已暂停' };
 const eventLabels = {
@@ -99,8 +98,8 @@ async function requestFingerprint(value) {
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function failureReason(run) {
-  return run?.events?.findLast(({ kind }) => kind === 'run.failed')?.payload.reason ?? '';
+function failurePayload(run) {
+  return run?.failure ?? run?.events?.findLast(({ kind }) => kind === 'run.failed')?.payload;
 }
 
 const knownFailures = {
@@ -113,33 +112,39 @@ const knownFailures = {
   build_failed: { title: '应用未能构建', detail: '生成了源码，但构建未通过。' },
   verification_failed: { title: '应用未通过检查' },
   source_unverified: { title: '本轮未确认可用版本' },
+  requirements_analysis_failed: { title: '需求核对未完成', detail: '已保留原需求，可以重新运行。' },
+  specification_draft_failed: { title: '规格草案未生成', detail: '已保留原需求，可以重新请求方案。' },
+  acceptance_plan_invalid: { title: '验收条件未通过校验', detail: '已保留需求，可以重试并重新生成验收条件。' },
+  acceptance_plan_missing: { title: '验收计划未生成', detail: '已保留需求，可以重新运行。' },
+  acceptance_review_failed: { title: '验收规则复核未完成', detail: '已保留需求，可以重新运行。' },
+  baseline_inspection_failed: { title: '所选版本未能完成核对', detail: '请打开所选版本后重试。' },
+  inspection_failed: { title: '查询未取得结果', detail: '可以重新查询所选版本。' },
+  model_credentials_unavailable: { title: '当前模型没有可用的 Key', detail: '请在模型设置中检测 Key 或选择可用模型。' },
+  build_environment_unavailable: { title: '构建环境暂不可用', detail: '已保留需求，可以重新运行。' },
+  specification_generation_failed: { title: '应用规格未生成' },
+  checkpoint_invalid: { title: '无法还原本次任务进展' },
+  conversion_not_approved: { title: '源码转换未确认' },
+  change_not_approved: { title: '本次修改未确认' },
+  project_archived: { title: '项目已归档', detail: '恢复项目后可以继续编辑。' },
+  delivery_conflict: { title: '交付时版本状态发生变化', detail: '请核对当前版本后重试。' },
+  delivery_failed: { title: '交付版本保存失败' },
+  internal_error: { title: '本轮运行遇到内部异常', detail: '原需求和已有版本已保留。' },
 };
 
 function failureCode(run) {
-  const adjustment = run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload.category;
-  return run?.events?.findLast(({ kind }) => kind === 'run.failed')?.payload.code ??
-    run?.events?.findLast(({ kind }) => kind === 'run.execution_stopped')?.payload.category ??
-    (adjustment === 'unsupported' ? 'runtime_unsupported' : adjustment === 'verification_limit' ? 'verification_limit' : undefined);
+  const adjustment = run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload;
+  const code = failurePayload(run)?.code ??
+    run?.events?.findLast(({ kind }) => kind === 'run.execution_stopped')?.payload.category ?? adjustment?.code;
+  if (code) return code;
+  if (adjustment?.category === 'unsupported') return 'runtime_unsupported';
+  if (adjustment?.category === 'verification_limit') return 'verification_limit';
+  const latestCheck = run?.events?.findLast(({ kind }) => ['build.completed', 'build.failed', 'verification.completed'].includes(kind));
+  if (latestCheck?.kind === 'build.failed') return 'build_failed';
+  if (latestCheck?.kind === 'verification.completed' && latestCheck.payload.status === 'check_failed') return 'verification_failed';
 }
 
 function failureTitle(run) {
-  const known = knownFailures[failureCode(run)];
-  if (known) return known.title;
-  const reason = failureReason(run);
-  const latestCheck = run?.events?.findLast(({ kind }) => ['build.completed', 'build.failed', 'verification.completed'].includes(kind));
-  const adjustment = run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload;
-  if (adjustment?.category === 'verification_limit') return '调整这一项后可以继续';
-  if (reason.startsWith(unsupportedFailurePrefix)) return '当前应用环境暂不支持这项需求';
-  if (/acceptance planning did not produce a valid test plan/i.test(reason)) return '验收条件还未准备好';
-  if (latestCheck?.kind === 'build.failed') return '应用未能构建';
-  if (latestCheck?.payload.status === 'check_failed' || /verification|acceptance|frozen checks|验收/i.test(reason)) return '应用未通过检查';
-  if (internalLimit(reason)) return '本次未能完成生成';
-  if (/build|构建/i.test(reason)) return '应用未能构建';
-  return '本次未能完成生成';
-}
-
-function internalLimit(reason) {
-  return typeof reason === 'string' && /budget|max turns|预算|内部轮次|额度/i.test(reason);
+  return knownFailures[failureCode(run)]?.title ?? '本次未能完成生成';
 }
 
 function ProjectStart({ create, check, close, initial, workspaceEpoch, pending, setPending, draftName, saveDraftName, clearCreatedName, createAllowed }) {
@@ -295,8 +300,7 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
     kind === 'verification.completed' && (!run.draft || run.draft.artifactDigest === payload.artifactDigest))?.payload;
   const showRecentCheck = recentCheck?.status === 'check_failed' && Array.isArray(recentCheck.results) && recentCheck.results.length > 0;
   const adjustment = status === 'failed' && run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload;
-  const reason = status === 'failed' ? failureReason(run) : '';
-  const adjustmentDetail = adjustment?.summary || (reason.startsWith(unsupportedFailurePrefix) ? reason.slice(unsupportedFailurePrefix.length) : '');
+  const missingCapabilities = status === 'failed' ? failurePayload(run)?.missingCapabilities ?? adjustment?.missingCapabilities : undefined;
   const failure = status === 'failed' ? knownFailures[failureCode(run)] : undefined;
 
   return <div className="run-card" data-run-status={paused ? 'paused' : status ?? 'idle'}>
@@ -311,7 +315,11 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
         {inspectedVersion && !project.archived_at && <a href={`${apiPrefix}/versions/${inspectedVersion.id}/source`}>下载所查版本的源码</a>}</>}
       {showRecentCheck && <p>已通过 {recentCheck.results.filter(({ passed }) => passed).length}/{recentCheck.results.length} 项检查。可查看过程记录中的结果。</p>}
       {!connection && paused && <p>{status === 'queued' ? '任务进展已保留。服务恢复后会自动继续。' : '任务进展已保留。可以核对状态。'}</p>}
-      {adjustmentDetail && <p>{adjustmentDetail}</p>}
+      {missingCapabilities?.length > 0 ? <ul aria-label="缺少的运行能力">
+        {missingCapabilities.map(({ capability, detail, quote, limitation }) => <li key={JSON.stringify([capability, detail, quote])}>
+          <strong>{detail}</strong> {limitation}
+        </li>)}
+      </ul> : adjustment?.summary && <p>{adjustment.summary}</p>}
       {failure?.detail && <p>{failure.detail}</p>}
       {recovery && <p>{run.draft ? (run.draft.canContinue ? '可以打开草稿，也可以继续修复。' : '可以打开草稿查看本次结果。') :
         `${project.head_version_id ? '上一可用版本仍可查看。' : '当前还没有可用版本。'} 原需求已保留，编辑后可以发起一次新运行。`}</p>}

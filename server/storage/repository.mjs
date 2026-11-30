@@ -693,11 +693,11 @@ export function openRepository(directory, now = Date.now) {
         return requireRun(owner, runId);
       });
     },
-    fail(runId, epoch, reason, code) {
+    fail(runId, epoch, reason, code = 'internal_error', missingCapabilities) {
       return transaction(() => {
         requireLease(runId, epoch);
         run("UPDATE runs SET status = 'failed', lease_until = NULL WHERE id = ?", runId);
-        appendEvent(runId, 'run.failed', { reason, ...(code ? { code } : {}) });
+        appendEvent(runId, 'run.failed', { reason, code, ...(missingCapabilities?.length ? { missingCapabilities } : {}) });
       });
     },
     finishWithoutVersion(runId, epoch, result) {

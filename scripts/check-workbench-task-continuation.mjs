@@ -3,10 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MaxTurnsExceededError, ModelBehaviorError } from '@openai/agents';
+import { MaxTurnsExceededError } from '@openai/agents';
 import { digest } from '../server/runner/contracts.mjs';
 import { generateApplication, ModelCallCapacityError } from '../server/runner/generate.mjs';
 import { runtimeAssessmentVersion } from '../server/runner/runtime-requirements.mjs';
+import { RunFailure } from '../server/runner/run-failure.mjs';
 import { openRepository } from '../server/storage/repository.mjs';
 import { executeRun } from '../server/worker-execution.mjs';
 
@@ -199,7 +200,7 @@ const changedRevision = digest(changedFiles);
 repository.savePlan(recover.id, start.lease_epoch, plan);
 repository.checkpoint(recover.id, start.lease_epoch, { files: changedFiles, revision: changedRevision, previousRevision: revision });
 assert.equal(repository.continueSourceRun(recover.id, start.lease_epoch, start.checkpoint_digest, 20), true);
-const interruptedModel = () => new ModelBehaviorError('OpenAI Responses request ended with unsuccessful terminal state "response.incomplete".');
+const interruptedModel = () => new RunFailure('model_incomplete', 'Fixture response stopped');
 const firstModelAttempt = repository.claim();
 await executeRun(firstModelAttempt, { repository, dailyLimit: 20, lifetime, async generate({ acceptedPlan, baseFiles, reserve }) {
   assert.deepEqual(acceptedPlan, plan);
@@ -251,5 +252,25 @@ await executeRun(exhausted, { repository, dailyLimit: 20, lifetime, async genera
 assert.equal(repository.run(owner, capped.id).status, 'failed');
 assert.equal(repository.events(owner, capped.id, 0).some(({ payload }) => payload?.cause === 'model_incomplete'), false);
 assert.equal(repository.project(owner, project.id).head_version_id, previousHead);
+for (const [instruction, expected, thrown] of [
+  ['无验收方案', 'acceptance_plan_missing', new RunFailure('acceptance_plan_missing', 'Fixture wording contains budget and build')],
+  ['意外错误', 'internal_error', new Error('Fixture wording contains budget and build')],
+  ['结构化运行能力', 'runtime_unsupported', null],
+]) {
+  const run = repository.enqueue(owner, project.id, { requestId: randomUUID(), sourceBaseVersionId: previousHead,
+    expectedHeadVersionId: previousHead, instruction });
+  const active = repository.claim();
+  assert.equal(active.id, run.id);
+  const missingCapabilities = [{ capability: 'external_service', detail: '实时天气', quote: instruction, limitation: '没有外部服务连接。' }];
+  await executeRun(active, { repository, dailyLimit: 20, lifetime, async generate() {
+    if (thrown) throw thrown;
+    return { status: 'failed', code: expected, reason: 'Fixture text', missingCapabilities };
+  } });
+  const events = repository.events(owner, run.id, 0);
+  assert.equal(events.at(-1).payload.code, expected);
+  assert.equal(events.some(({ kind }) => kind === 'run.execution_stopped'), false);
+  if (!thrown) assert.deepEqual(events.at(-1).payload.missingCapabilities, missingCapabilities);
+  if (expected === 'internal_error') assert.doesNotMatch(events.at(-1).payload.reason, /Fixture/);
+}
 repository.close();
 console.log('PASS persisted draft, confirmation identity, restart, cached diagnostics, bounded worker continuation, incomplete model recovery and verified commit');

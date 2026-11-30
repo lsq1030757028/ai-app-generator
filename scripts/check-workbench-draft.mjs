@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { RunContext } from '@openai/agents';
+import { MaxTurnsExceededError, RunContext } from '@openai/agents';
 import { generateApplication, planRequirements } from '../server/runner/generate.mjs';
 import { mentionedPptxFileNames, proposeSpecDraft, unsupportedAppScope } from '../server/runner/spec-draft.mjs';
 import { platformGameDelivery, platformGameplayFeature } from '../server/runner/product-behavior.mjs';
@@ -128,7 +128,7 @@ assert.equal(platformDraft.draft.goal, '制作原创单关横版小游戏《云�
 assert.ok(platformDraft.draft.evidence.some(({ source, statement }) => source === 'judgment' && statement.includes('原创角色')));
 assert.ok(platformDraft.draft.evidence.some(({ source, statement }) => source === 'judgment' && statement.includes('增加暂停按钮')));
 const proposalDefaults = [];
-const fallbackGame = await planWithBrowserScope({ async run() { throw new Error('Max turns exceeded'); } },
+const fallbackGame = await planWithBrowserScope({ async run() { throw new MaxTurnsExceededError('Fixture ended without a draft'); } },
   { instruction: gameOriginal }, undefined, true, {}, async (kind) => proposalDefaults.push(kind));
 assert.equal(fallbackGame.draft.goal, '制作原创单关横版小游戏《风铃峡谷》');
 assert.deepEqual(fallbackGame.draft.features, [platformGameplayFeature]);
@@ -713,11 +713,15 @@ for (const [category, summary] of [
   ['unsupported', '可先使用本机输入的数据。'],
 ]) {
   const events = [];
-  const result = await generateApplication({ instruction: '保持中文标题并导出', acceptedPlan: { status: category, reason: summary },
+  const code = category === 'unsupported' ? 'runtime_unsupported' : 'verification_limit';
+  const evidence = category === 'unsupported' ? { missingCapabilities: [{ capability: 'external_service', detail: '汇率服务', quote: null, limitation: '预览缺少外部连接' }] } : {};
+  const result = await generateApplication({ instruction: '保持中文标题并导出', acceptedPlan: { status: category, reason: summary, ...evidence },
     reserve: () => assert.fail('Plan adjustment feedback must not use the model'),
     onEvent: (event, payload) => events.push([event, payload]) });
   assert.equal(result.status, 'failed');
+  assert.equal(result.code, code);
+  assert.deepEqual(result.missingCapabilities, evidence.missingCapabilities);
   assert.match(result.reason, /本机输入|文稿标题仍可使用中文/u);
-  assert.deepEqual(events, [['requirements.adjustment_required', { category, summary }]]);
+  assert.deepEqual(events, [['requirements.adjustment_required', { category, code, summary, ...evidence }]]);
 }
 console.log('PASS contextual and grounded draft, unsupported scope and alternatives, confirmed feature and PPTX correction gates');

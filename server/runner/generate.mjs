@@ -8,7 +8,8 @@ import { generateSpecApplication } from './appspec/generate.mjs';
 import { asksForSpecDraft, mentionedPptxFileNames, normalizeWorkbenchDeliverables, proposeSpecDraft, unsupportedAppScope } from './spec-draft.mjs';
 import { officialDocsInstructions, officialDocsTool } from './official-docs.mjs';
 import { defaultPptxFileName, pptxFileName } from './preview-policy.mjs';
-import { assessRuntimeRequirements, runtimeAssessmentVersion, runtimeRequirementsSchema, runtimeScopeInstructions } from './runtime-requirements.mjs';
+import { assessRuntimeRequirements, missingRuntimeCapability, runtimeAssessmentVersion, runtimeRequirementsSchema, runtimeScopeInstructions } from './runtime-requirements.mjs';
+import { ModelCallCapacityError, RunFailure } from './run-failure.mjs';
 import { coversPlatformGameplay, delegatesProductChoice, isStandardPlatformDraft, isUnspecifiedPlatformGameRequest, platformGameCase, platformGameDelivery, platformGameImplementation, platformVerificationLimits, readPlatformCoinReward, standardPlatformRoute, wantsPlatformGame } from './product-behavior.mjs';
 import { compilePlatformGame } from './platform-source.mjs';
 import { localEnvironmentModel } from '../config.mjs';
@@ -1010,7 +1011,7 @@ async function runScopeReader(runner, reader, input, readResult, signal) {
     try {
       await runner.run(reader, JSON.stringify(request), { maxTurns: 3, signal });
     } catch (error) {
-      if (signal?.aborted || !/Max turns|response\.incomplete/i.test(String(error?.message ?? error))) throw error;
+      if (signal?.aborted || !(error instanceof MaxTurnsExceededError || isIncompleteModelResponse(error))) throw error;
     }
     if (readResult()) return;
   }
@@ -1030,7 +1031,7 @@ async function reviewImplicitRemoval(runner, instruction, signal) {
     instructions: 'Classify only from the original user request and their written answers. Use remove only if an existing user-visible feature or control must disappear, be hidden, or stop being available. Use change when a retained feature changes a parameter, count, text, or rule. Keeping the named controls and changing a score increment from one to two is a change. Use unclear when the original request does not decide whether a feature should disappear.',
   });
   await runScopeReader(runner, reviewer, { instruction }, () => intent, signal);
-  if (!intent) throw new Error('模型暂未完成移除影响核对。原需求会保留，可以重新运行。');
+  if (!intent) throw new RunFailure('requirements_analysis_failed', '模型暂未完成移除影响核对。原需求会保留，可以重新运行。');
   return intent;
 }
 
@@ -1066,7 +1067,7 @@ async function reviewCountQualifiers(runner, instruction, qualifiers, signal) {
     instructions: 'Read the original request independently. Each candidate already identifies a literal requested numerical effect and quotes another clause. Return numeric_condition if any other clause limits when that numerical effect may occur, including when a setting or display mode controls it. Return separate_requirement only if all quoted clauses address unrelated behavior such as styling, a timestamp, or navigation. Return unclear if the original request does not clearly connect or separate a clause. Evaluate the relationship between the sentences, not individual words. Do not assume that a clause mentioning a display mode applies to presentation alone.',
   });
   await runScopeReader(runner, reviewer, { instruction, qualifiers }, () => assessment, signal);
-  if (!assessment) throw new Error('模型暂未完成清单联动条件核对。原需求会保留，可以重新运行。');
+  if (!assessment) throw new RunFailure('requirements_analysis_failed', '模型暂未完成清单联动条件核对。原需求会保留，可以重新运行。');
   return assessment;
 }
 
@@ -1087,18 +1088,12 @@ async function readIndependentCountPeers(runner, instruction, signal) {
     instructions: 'Read the original user request and user answers independently of any plan. Record every list whose own count or selection must remain unchanged when a peer is operated. Preserve exact spelling and symbols. Exclude derived totals. For allowedSharedCounts record the source list operated, the recipient whose numerical count can change, and whether the permission applies when checking, clearing, or both. Updating a timestamp or its display does not change that numerical count. Quote the whole literal causal sentence including any condition. If a separate phrase conditions that same numeric effect, copy it into conditionQuote. Never infer permission for a different list, direction, or operation. Copy an exact quote in undoAllQuote when undo applies to all lists. Use undoSubsetQuote only when undo is explicitly limited to a named subset. Use empty strings when unstated.',
   });
   await runScopeReader(runner, reviewer, { instruction }, () => scope, signal);
-  if (!scope) throw new Error('模型暂未完成清单独立性核对。原需求会保留，可以重新运行。');
-  if (scope.names.length < 2) throw new Error('The independent review did not identify the full set of list counts. Keep all peer list names in the acceptance plan.');
+  if (!scope) throw new RunFailure('requirements_analysis_failed', '模型暂未完成清单独立性核对。原需求会保留，可以重新运行。');
+  if (new Set(scope.names).size < 2) throw new RunFailure('requirements_analysis_failed', 'The independent review did not identify the full set of list counts. Keep all peer list names in the acceptance plan.');
   return scope;
 }
 
-export class ModelCallCapacityError extends Error {
-  constructor() {
-    super('Model call budget exhausted');
-  }
-}
-
-export { isIncompleteModelResponse };
+export { isIncompleteModelResponse, ModelCallCapacityError };
 
 function createRunner(reserve, modelProfile) {
   return new Runner({
@@ -1118,6 +1113,42 @@ function runtimeUserStatements(input) {
     ...(input.userAnswers ?? clarificationAnswers.map(({ answer }) => answer)),
     ...(input.confirmedDraft ? [input.confirmedDraft.goal, ...input.confirmedDraft.features, ...input.confirmedDraft.assumptions] : []),
   ];
+}
+
+async function reviewRuntimeRequirements(runner, assessment, userStatements, signal) {
+  if (!assessment.status && !assessment.question) return assessment;
+  let result;
+  const submit = tool({
+    name: 'submit_runtime_review',
+    description: 'Record only dependencies of actual application behavior.',
+    parameters: z.strictObject({ runtimeRequirements: runtimeRequirementsSchema }),
+    execute: async ({ runtimeRequirements }) => {
+      const checked = assessRuntimeRequirements(runtimeRequirements, userStatements);
+      if (!checked) return { status: 'rejected', reason: 'Quote an exact phrase from userStatements.' };
+      result = checked;
+      return { status: 'recorded' };
+    },
+  });
+  const reviewer = new Agent({
+    name: 'Application runtime dependency reviewer', model, tools: [submit],
+    modelSettings: { maxTokens: 1800, parallelToolCalls: false, reasoning: { effort: 'none' }, toolChoice: 'required' },
+    toolUseBehavior: () => result ? { isFinalOutput: true, finalOutput: 'Runtime reviewed' } : { isFinalOutput: false },
+    instructions: [
+      'Independently read userStatements in order. Identify what a person actually causes the delivered app to do at runtime.',
+      'Showing teaching material, text, or sample code is a browser capability. It does not execute the programs described in that content.',
+      'Offline operation of ordinary browser controls and computation needs no external runtime. An explicitly excluded behavior is neither required nor uncertain. If all operations fit the preview, submit an empty list.',
+      'If a required action needs a real remote service, platform process, installed interpreter, persistence, account or other capability, cite the phrase that requests that action. Do not scope down a required action.',
+      runtimeScopeInstructions,
+    ].join(' '),
+  });
+  try {
+    await runScopeReader(runner, reviewer, { userStatements }, () => result, signal);
+  } catch (error) {
+    if (signal?.aborted || error instanceof RunFailure) throw error;
+    throw new RunFailure('requirements_analysis_failed', '运行条件复核未完成，需求已保留，可以重新运行。');
+  }
+  if (!result) throw new RunFailure('requirements_analysis_failed', '运行条件复核未完成，需求已保留，可以重新运行。');
+  return result;
 }
 
 export async function readRequestScope(runner, input, signal) {
@@ -1157,8 +1188,8 @@ export async function readRequestScope(runner, input, signal) {
   });
   await runScopeReader(runner, reader, { instruction: input.instruction, userStatements, confirmedDraft: input.confirmedDraft,
     existingVersion: Boolean(input.project?.selectedVersionId) }, () => scope, signal);
-  if (!scope) throw new Error('模型暂未完成需求核对。原需求会保留，可以重新运行。');
-  return scope;
+  if (!scope) throw new RunFailure('requirements_analysis_failed', '模型暂未完成需求核对。原需求会保留，可以重新运行。');
+  return { ...scope, runtimeAssessment: await reviewRuntimeRequirements(runner, scope.runtimeAssessment, userStatements, signal) };
 }
 
 function clarificationSuggestion(scope, explicitChoice) {
@@ -1229,10 +1260,15 @@ export async function reviewArithmetic(runner, input, plan, signal, scope) {
       'Use the supplied tool. For a rejection give specific corrected numeric samples and their required displayed text. For an approval give a short grounded reason.',
     ].join(' '),
   });
-  await runner.run(reviewer, JSON.stringify({ instruction: input.instruction, previousPlan: input.previousPlan, independentlyReadRequirement: scope,
-    ...(gameplay ? { platformGameScore: { initial: 0, onContact: Number(gameplay.value || 1), afterRestart: 0 } } : {}),
-    rules: plan.rules, cases: plan.cases }), { maxTurns: 3, signal });
-  if (!verdict) throw new Error('The independent arithmetic reviewer returned no verdict.');
+  try {
+    await runner.run(reviewer, JSON.stringify({ instruction: input.instruction, previousPlan: input.previousPlan, independentlyReadRequirement: scope,
+      ...(gameplay ? { platformGameScore: { initial: 0, onContact: Number(gameplay.value || 1), afterRestart: 0 } } : {}),
+      rules: plan.rules, cases: plan.cases }), { maxTurns: 3, signal });
+  } catch (error) {
+    if (signal?.aborted || error instanceof RunFailure) throw error;
+    throw new RunFailure('acceptance_review_failed', 'The independent arithmetic reviewer could not finish.');
+  }
+  if (!verdict) throw new RunFailure('acceptance_review_failed', 'The independent arithmetic reviewer returned no verdict.');
   if (verdict.planArithmetic === 'mismatch') throw Object.assign(new Error(verdict.reason), { code: 'arithmetic_mismatch' });
   const required = verdict.requestedArithmetic === 'required';
   if (verdict.planArithmetic !== (required ? 'matches' : 'not_applicable')) {
@@ -1246,6 +1282,7 @@ export async function reviewArithmetic(runner, input, plan, signal, scope) {
 
 export async function planRequirements(runner, input, signal, enableSpecs, routeOptions, onEvent, referenceTool) {
   let frozen;
+  let planningFailure;
   const rejections = new Set();
   let previousRejection;
   let repeatedRejection = false;
@@ -1287,7 +1324,8 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
   if (requestScope.runtimeAssessment.status || requestScope.runtimeAssessment.question) return requestScope.runtimeAssessment;
   if (confirmedStatements) {
     const limits = unsupportedAppScope(confirmedStatements);
-    if (limits.length) return { status: 'unsupported', reason: limits.map(({ name, alternative }) => `${name}。${alternative}`).join(' ') };
+    if (limits.length) return { status: 'unsupported', reason: limits.map(({ name, alternative }) => `${name}。${alternative}`).join(' '),
+      missingCapabilities: limits.map(({ capability, name, quote, disclosure }) => missingRuntimeCapability(capability, name, quote, disclosure)) };
     if (confirmedPptxNames.length > 1 || !pptxFileName.test(confirmedPptxName)) {
       return { status: 'verification_limit', reason: `PPTX 导出使用一个固定的 ASCII 文件名，可用 ${defaultPptxFileName}。文稿标题仍可使用中文。` };
     }
@@ -1369,7 +1407,7 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
     removalNavigation = result.navigation ?? [];
     if (result.matches === 1 && (!removalControl?.role || !removalControl?.name ||
         removalNavigation.length !== navigation.length || removalNavigation.some(({ role, name }) => !role || !name))) {
-      throw new Error('无法确认所选控件的打开路径，请重试当前版本。');
+      throw new RunFailure('baseline_inspection_failed', '无法确认所选控件的打开路径，请重试当前版本。');
     }
     if (result.matches === 0) {
       const failedStep = result.at ? `打开路径中的「${result.at}」未找到，或存在重名控件。` : '';
@@ -1418,11 +1456,15 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
       try {
         const plan = acceptanceSchema.parse(submission.plan);
         const runtimeRequirements = runtimeRequirementsSchema.parse(submission.runtimeRequirements);
-        const runtimeAssessment = assessRuntimeRequirements(runtimeRequirements, userStatements);
+        let runtimeAssessment = assessRuntimeRequirements(runtimeRequirements, userStatements);
         if (!runtimeAssessment) throw new Error('Each runtime dependency must have an exact quote from userStatements. Remove dependencies introduced by this plan that the user did not request.');
+        runtimeAssessment = await reviewRuntimeRequirements(runner, runtimeAssessment, userStatements, signal);
         if (runtimeAssessment.status || runtimeAssessment.question) {
           frozen = runtimeAssessment;
           return { status: 'recorded' };
+        }
+        if (useStructuredPlan && plan.intent === 'change' && !plan.question.trim() && plan.runtime !== 'in-memory') {
+          throw new Error('A non-browser runtime must be backed by runtimeRequirements with a user quote. Recheck the dependency and resubmit.');
         }
         const requiresVisibleFilename = [requestText, ...(confirmedStatements ?? [])].some((statement) =>
           /(?:显示|展示|呈现|标注).{0,12}文件名|文件名.{0,12}(?:可见|显示|展示)|\b(?:show|display|render).{0,20}(?:file name|filename)\b/iu.test(statement));
@@ -1520,6 +1562,10 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
           : {};
         frozen = { ...decision, ...removalApproval };
       } catch (error) {
+        if (error instanceof RunFailure || signal?.aborted) {
+          planningFailure = error;
+          return { status: 'planning_unavailable' };
+        }
         const message = error instanceof z.ZodError
           ? error.issues.slice(0, 4).map(({ path, message }) => `${path.join('.')}: ${message}`).join(', ') : error.message;
         const reason = message.slice(0, 350);
@@ -1536,7 +1582,7 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
   const reviewer = new Agent({
     name: 'Independent acceptance planner', model,
     modelSettings: { maxTokens: 12_000, parallelToolCalls: false, reasoning: { effort: 'none' }, toolChoice: 'required' },
-    toolUseBehavior: () => frozen
+    toolUseBehavior: () => frozen || planningFailure
       ? { isFinalOutput: true, finalOutput: 'Acceptance plan recorded' }
       : repeatedRejection && input.confirmedDraft ? { isFinalOutput: true, finalOutput: 'Acceptance plan requires a fresh attempt' } : { isFinalOutput: false },
     instructions: [
@@ -1623,13 +1669,14 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
     try {
       await runner.run(reviewer, JSON.stringify(request), { maxTurns: useStructuredPlan && !freshAttempt ? 6 : 4, signal });
     } catch (error) {
-      if (!/^Max turns/i.test(error.message)) throw error;
+      if (!(error instanceof MaxTurnsExceededError)) throw error;
     }
+    if (planningFailure) throw planningFailure;
     if (frozen) return frozen;
     if (rejections.size && !input.confirmedDraft) break;
   }
-  if (rejections.size) throw new Error('Acceptance planning did not produce a valid test plan.');
-  throw new Error('The acceptance planner produced no executable plan');
+  if (rejections.size) throw new RunFailure('acceptance_plan_invalid', 'Acceptance planning did not produce a valid test plan.');
+  throw new RunFailure('acceptance_plan_missing', 'The acceptance planner produced no executable plan');
 }
 
 async function inspectApplication(runner, instruction, workspace, projectFacts, signal) {
@@ -1647,11 +1694,11 @@ async function inspectApplication(runner, instruction, workspace, projectFacts, 
   try {
     response = await runner.run(inspector, request, { maxTurns: 4, signal });
   } catch (error) {
-    if (signal?.aborted || !String(error.message).includes('response.incomplete')) throw error;
+    if (signal?.aborted || !isIncompleteModelResponse(error)) throw error;
     response = await runner.run(inspector, request, { maxTurns: 4, signal });
   }
   const summary = String(response.finalOutput ?? '').trim().slice(0, 2500);
-  return summary ? { status: 'inspected', summary } : { status: 'failed', reason: '查询没有得到可用结果，可以重新查询此版本。' };
+  return summary ? { status: 'inspected', summary } : { status: 'failed', code: 'inspection_failed', reason: '查询没有得到可用结果，可以重新查询此版本。' };
 }
 
 export async function generateApplication({ instruction, baseFiles = {}, previousPlan, projectFacts, acceptedPlan, baseRepresentation, specCheckpoint, readOnly, conversionAnswer,
@@ -1663,8 +1710,8 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   const referenceTool = officialDocsTool(signal);
   const workspace = createWorkspace(baseFiles, onCheckpoint);
   if (readOnly) return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
-  if (conversionAnswer !== undefined && conversionAnswer !== '确认转换') return { status: 'failed', reason: '本次未确认源码转换，原规格版本保留。' };
-  if (explicitChangeConfirmation === 'rejected') return { status: 'failed', reason: '本次修改未确认，已有版本保留。' };
+  if (conversionAnswer !== undefined && conversionAnswer !== '确认转换') return { status: 'failed', code: 'conversion_not_approved', reason: '本次未确认源码转换，原规格版本保留。' };
+  if (explicitChangeConfirmation === 'rejected') return { status: 'failed', code: 'change_not_approved', reason: '本次修改未确认，已有版本保留。' };
   if (!acceptedPlan) await onEvent('run.progress', { phase: 'requirements', state: 'started' });
   const routeOptions = {
     needsShortcut: /\bkeydown\b|\bkeyboard shortcut\b|键盘快捷键/i.test(originalInstruction),
@@ -1687,7 +1734,9 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
       const toolchain = await resolveJobToolchain(undefined, { signal });
       const result = await isolatedJob('verify', { ...base, inspectControl: { name, navigation } }, { signal, toolchain });
       if (result.status === 'control_unreachable' && result.artifactDigest === base.artifactDigest) return { matches: 0, at: result.at };
-      if (result.status !== 'control_inspected' || result.artifactDigest !== base.artifactDigest) throw new Error('无法核对所选版本中的控件，请打开该版本后重试。');
+      if (result.status !== 'control_inspected' || result.artifactDigest !== base.artifactDigest) {
+        throw new RunFailure('baseline_inspection_failed', '无法核对所选版本中的控件，请打开该版本后重试。');
+      }
       return result;
     }),
   }, signal, enableSpecs, routeOptions, onEvent, referenceTool);
@@ -1701,13 +1750,15 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   }
   if (plan.question) return { status: 'needs_clarification', question: plan.question, suggestion: plan.suggestion, draft: plan.draft };
   if (plan.status === 'verification_limit' || plan.status === 'unsupported') {
-    await onEvent('requirements.adjustment_required', { category: plan.status, summary: plan.reason });
-    return { status: 'failed', code: plan.status === 'verification_limit' ? 'verification_limit' : 'runtime_unsupported',
+    const code = plan.status === 'verification_limit' ? 'verification_limit' : 'runtime_unsupported';
+    const evidence = plan.missingCapabilities ? { missingCapabilities: plan.missingCapabilities } : {};
+    await onEvent('requirements.adjustment_required', { category: plan.status, code, summary: plan.reason, ...evidence });
+    return { status: 'failed', code, ...evidence,
       reason: plan.status === 'verification_limit' ? plan.reason : `应用运行环境暂不支持该需求。${plan.reason}` };
   }
   if (plan.intent === 'inspect') return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
   if (plan.intent === 'archive' || plan.intent === 'restore') return { status: 'lifecycle', command: plan.intent };
-  if (projectFacts?.archived) return { status: 'failed', reason: 'Restore the archived project before changing it' };
+  if (projectFacts?.archived) return { status: 'failed', code: 'project_archived', reason: 'Restore the archived project before changing it' };
   if (!acceptedPlan && !approvedPlan && (explicitChangeConfirmation === 'required' || (plannedRemoval && projectFacts?.selectedVersionId))) {
     const approvalScope = plannedRemoval ? `你的修改请求为「${originalInstruction}」。` : plan.goal;
     return { status: 'needs_clarification', question: changeApprovalQuestion(approvalScope, plannedRemoval),

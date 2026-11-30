@@ -8,17 +8,23 @@ export async function generateSpecApplication({ runner, model, instruction, plan
   specCheckpoint, checkpointSpec, reserve, onEvent, signal }) {
   const requiredRules = plan.rules.map(({ id, capability }) => ({ rule: id, capability }));
   let ready;
-  let lastFailure = 'No specification passed the frozen checks';
+  let lastFailure = { code: 'specification_generation_failed', reason: 'No specification passed the frozen checks' };
   let revision = digest(snapshot(baseFiles));
 
   async function verify(compiled) {
-    if (reserve && !await reserve('build')) return { status: 'build_budget_exceeded' };
+    if (reserve && !await reserve('build')) {
+      lastFailure = { code: 'resource_limit', reason: 'Build budget exhausted before the specification passed' };
+      return { status: 'build_budget_exceeded' };
+    }
     await onEvent('run.progress', { phase: 'build', state: 'started' });
     const build = await isolatedJob('build', { files: compiled.files }, { signal, toolchain });
     await onEvent(build.status === 'built' ? 'build.completed' : 'build.failed',
       build.status === 'built' ? { status: build.status, artifactDigest: build.artifactDigest } : build);
     await onEvent('run.progress', { phase: 'build', state: build.status === 'built' ? 'completed' : 'repairing' });
-    if (build.status !== 'built') return build;
+    if (build.status !== 'built') {
+      lastFailure = { code: 'build_failed', reason: 'The specification could not be built' };
+      return build;
+    }
     if (build.sourceDigest !== compiled.sourceDigest) throw new Error('Specification and built source differ');
     await onEvent('run.progress', { phase: 'verification', state: 'started' });
     const verification = await isolatedJob('verify', verificationJobInput(build, plan), { signal, toolchain });
@@ -26,6 +32,8 @@ export async function generateSpecApplication({ runner, model, instruction, plan
     await onEvent('run.progress', { phase: 'verification', state: verification.status === 'verified' ? 'completed' : 'repairing' });
     if (verification.status === 'verified' && verification.artifactDigest === build.artifactDigest && verification.requirementsDigest === plan.digest) {
       ready = { status: 'ready', plan, summary: plan.goal, files: compiled.files, build, verification, toolchain };
+    } else {
+      lastFailure = { code: 'verification_failed', reason: 'The application did not pass the frozen checks' };
     }
     return { status: verification.status, results: verification.results };
   }
@@ -35,7 +43,7 @@ export async function generateSpecApplication({ runner, model, instruction, plan
     const compiled = compileAppSpec(specCheckpoint.spec, requiredRules);
     if (compiled.status !== 'compiled' || compiled.sourceDigest !== revision ||
         compiled.representation.release.compilerDigest !== specCheckpoint.release.compilerDigest) {
-      return { status: 'failed', reason: 'The pinned specification release cannot reproduce the saved checkpoint' };
+      return { status: 'failed', code: 'checkpoint_invalid', reason: 'The pinned specification release cannot reproduce the saved checkpoint' };
     }
     retryEvidence = await verify(compiled);
     if (ready) return ready;
@@ -53,9 +61,7 @@ export async function generateSpecApplication({ runner, model, instruction, plan
       if (compiled.status !== 'compiled') return compiled;
       await checkpointSpec({ spec: compiled.representation.spec, requiredRules, previousRevision: revision });
       revision = compiled.sourceDigest;
-      const result = await verify(compiled);
-      if (result.status === 'build_budget_exceeded') lastFailure = 'Build budget exhausted before the specification passed';
-      return result;
+      return verify(compiled);
     },
   });
   const builder = new Agent({
@@ -75,5 +81,5 @@ export async function generateSpecApplication({ runner, model, instruction, plan
   });
   await runner.run(builder, JSON.stringify({ instruction, schema: appSpecModelSchema(), rules: plan.rules, frozenAcceptance: plan.cases,
     previousSpec: specCheckpoint?.spec ?? baseRepresentation?.spec, retryEvidence }), { maxTurns: 7, signal });
-  return ready ?? { status: 'failed', reason: lastFailure };
+  return ready ?? { status: 'failed', ...lastFailure };
 }

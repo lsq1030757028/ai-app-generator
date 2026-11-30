@@ -1,5 +1,7 @@
 import { Agent, MaxTurnsExceededError, ModelBehaviorError, tool } from '@openai/agents';
 import { z } from 'zod';
+import { ModelCallCapacityError, RunFailure } from './run-failure.mjs';
+import { isIncompleteModelResponse } from '../model-provider.mjs';
 import { maxAcceptanceCases } from './contracts.mjs';
 import { defaultPptxFileName, pptxFileName, supportedAppRuntime } from './preview-policy.mjs';
 import { officialDocsInstructions } from './official-docs.mjs';
@@ -68,27 +70,29 @@ const proposalInput = z.strictObject({
 });
 
 const runtimeConstraints = [
-  { name: '外部服务', pattern: /(?:调用|接入|连接|依赖|使用|请求)\s*(?:(?:外部|第三方|云端|远程|在线)\s*(?:的\s*)?(?:AI|模型|接口|API|服务)|大模型|AI模型|OpenAI|DeepSeek|ChatGPT|GPT|LLM)|(?:外部|云端|在线)\s*(?:AI|模型).{0,16}(?:生成|创作|写|处理)|(?:HTTP(?:S)?|网络)\s*(?:请求|调用|访问|获取)|(?:从|通过)\s*(?:互联网|网络|网上|外网)\s*(?:下载|读取|获取|请求|拉取|访问|查询|抓取)|\b(?:call|use|access|connect to|invoke|request)\s+(?:an?\s+)?(?:external|third-party|cloud|remote|hosted)\s+(?:AI|model|API|service)|\b(?:call|invoke|request|access|use)\s+(?:the\s+)?(?:OpenAI|DeepSeek|ChatGPT|GPT|LLM)\s*(?:API|service|model)?|\b(?:send|make)\s+(?:an?\s+)?(?:https?|network)\s+requests?\b|\b(?:fetch|download|retrieve|pull)\b.{0,36}\bfrom (?:the )?(?:internet|web|external services?)\b/iu, alternative: '可使用预览内的固定本地规则处理内容。', disclosure: '当前预览不提供外部模型或服务调用。' },
-  { name: '应用数据持久化', pattern: /自动保存|自动存入|刷新(?:页面)?后.{0,8}(?:恢复|保留)|跨(?:刷新|会话).{0,10}(?:持久|保存|恢复)|(?:服务器|云端|后台).{0,12}(?:保存|存储|持久化|数据库|记录|写入|同步)|(?:保存|存储|同步|写入).{0,12}(?:服务器|云端|数据库)|\blocalStorage\b|\bsessionStorage\b|\bIndexedDB\b|auto[- ]?save|persist.{0,24}(?:refresh|reload|sessions)/iu, alternative: '可在当前预览内编辑，并通过支持的导出操作保存成果。', disclosure: '当前预览不提供应用数据持久化。' },
-  { name: '账号或多人协作', pattern: /会员账号|用户账号|注册(?:用户|账号|帐号|会员)|用户注册|账号(?:登录|系统)|用户登录|登录账号|多人协作|在线协作|\b(?:create|register|require)\s+(?:user\s+)?accounts?\b|\b(?:sign[- ]?in|authentication|real[- ]?time collaboration|multi[- ]user collaboration)\b/iu, alternative: '可在本机完成单人流程。', disclosure: '当前预览不提供多人协作。当前预览不提供账号登录。' },
-  { name: '动态 PPTX 文件名', pattern: /文件名.{0,8}(?:取自?|来自|按|根据|随|使用|采用|等于|由).{0,14}(?:标题|输入|动态)|\bfile\s*name.{0,16}(?:matches|from|based on|depend).{0,18}(?:title|input)\b/iu, alternative: `文稿内容和标题可编辑，导出使用固定文件名 ${defaultPptxFileName}。`, disclosure: '当前预览不提供根据文稿标题变化的文件名。' },
+  { capability: 'external_service', name: '外部服务', pattern: /(?:调用|接入|连接|依赖|使用|请求)\s*(?:(?:外部|第三方|云端|远程|在线)\s*(?:的\s*)?(?:AI|模型|接口|API|服务)|大模型|AI模型|OpenAI|DeepSeek|ChatGPT|GPT|LLM)|(?:外部|云端|在线)\s*(?:AI|模型).{0,16}(?:生成|创作|写|处理)|(?:HTTP(?:S)?|网络)\s*(?:请求|调用|访问|获取)|(?:从|通过)\s*(?:互联网|网络|网上|外网)\s*(?:下载|读取|获取|请求|拉取|访问|查询|抓取)|\b(?:call|use|access|connect to|invoke|request)\s+(?:an?\s+)?(?:external|third-party|cloud|remote|hosted)\s+(?:AI|model|API|service)|\b(?:call|invoke|request|access|use)\s+(?:the\s+)?(?:OpenAI|DeepSeek|ChatGPT|GPT|LLM)\s*(?:API|service|model)?|\b(?:send|make)\s+(?:an?\s+)?(?:https?|network)\s+requests?\b|\b(?:fetch|download|retrieve|pull)\b.{0,36}\bfrom (?:the )?(?:internet|web|external services?)\b/iu, alternative: '可使用预览内的固定本地规则处理内容。', disclosure: '当前预览不提供外部模型或服务调用。' },
+  { capability: 'persistent_data', name: '应用数据持久化', pattern: /自动保存|自动存入|刷新(?:页面)?后.{0,8}(?:恢复|保留)|跨(?:刷新|会话).{0,10}(?:持久|保存|恢复)|(?:服务器|云端|后台).{0,12}(?:保存|存储|持久化|数据库|记录|写入|同步)|(?:保存|存储|同步|写入).{0,12}(?:服务器|云端|数据库)|\blocalStorage\b|\bsessionStorage\b|\bIndexedDB\b|auto[- ]?save|persist.{0,24}(?:refresh|reload|sessions)/iu, alternative: '可在当前预览内编辑，并通过支持的导出操作保存成果。', disclosure: '当前预览不提供应用数据持久化。' },
+  { capability: 'user_accounts', name: '账号或多人协作', pattern: /会员账号|用户账号|注册(?:用户|账号|帐号|会员)|用户注册|账号(?:登录|系统)|用户登录|登录账号|多人协作|在线协作|\b(?:create|register|require)\s+(?:user\s+)?accounts?\b|\b(?:sign[- ]?in|authentication|real[- ]?time collaboration|multi[- ]user collaboration)\b/iu, alternative: '可在本机完成单人流程。', disclosure: '当前预览不提供多人协作。当前预览不提供账号登录。' },
+  { capability: 'dynamic_pptx_filename', name: '动态 PPTX 文件名', pattern: /文件名.{0,8}(?:取自?|来自|按|根据|随|使用|采用|等于|由).{0,14}(?:标题|输入|动态)|\bfile\s*name.{0,16}(?:matches|from|based on|depend).{0,18}(?:title|input)\b/iu, alternative: `文稿内容和标题可编辑，导出使用固定文件名 ${defaultPptxFileName}。`, disclosure: '当前预览不提供根据文稿标题变化的文件名。' },
 ];
 
 export function unsupportedAppScope(statements, presentation = statements.some((statement) => mentionsScope(statement, presentationTerms))) {
   const clauseBreaks = /[，,。；;！!？?\r\n]|但(?:是)?|不过|\bbut\b/iu;
   const negated = /(?:不(?:需要|支持|提供|使用|允许|依赖|进行|默认|通过|用|会)?|无(?:需|须)?|禁止|避免|无需|不做|不应|without|no|not|never|don't)\s*(?:再\s*)?(?:任何\s*)?$/iu;
   const clauses = statements.flatMap((statement) => statement.split(clauseBreaks));
-  return runtimeConstraints.filter(({ name, pattern }) => {
-    if (name === '动态 PPTX 文件名' && !presentation) return false;
+  return runtimeConstraints.flatMap((constraint) => {
+    const { pattern } = constraint;
+    if (constraint.capability === 'dynamic_pptx_filename' && !presentation) return [];
     const matches = new RegExp(pattern.source, `${pattern.flags}g`);
-    return clauses.some((clause) => Array.from(clause.matchAll(matches)).some((match) => {
+    const clause = clauses.find((clause) => Array.from(clause.matchAll(matches)).some((match) => {
       if (negated.test(clause.slice(0, match.index))) return false;
-      if (name !== '应用数据持久化') return true;
+      if (constraint.capability !== 'persistent_data') return true;
       const continuation = clause.slice(match.index, match.index + match[0].length + 16);
       const explicitlyDisabled = /不(?:会|能|允许|做|提供|再|支持|应|需要|会自动)?(?:自动)?\s*(?:恢复|保留|保存|存储|记录|写入|同步)/u.test(continuation);
       const resetToExample = /(?:刷新|重载).{0,14}(?:恢复|回到)\s*(?:为\s*)?(?:初始|默认|空白|预置|内置|示例)/u.test(continuation);
       return !explicitlyDisabled && !resetToExample;
     }));
+    return clause ? [{ ...constraint, quote: clause.trim().slice(0, 240) }] : [];
   });
 }
 
@@ -344,8 +348,8 @@ export async function proposeSpecDraft(runner, { instruction, originalInstructio
       unsupportedUserRequests: unsupported.map(({ name, alternative }) => ({ name, alternative })) }), { maxTurns: 3, signal });
   } catch (error) {
     signal?.throwIfAborted();
-    const recoverable = error instanceof MaxTurnsExceededError || error instanceof ModelBehaviorError ||
-      /Max turns|response.incomplete|Model call budget exhausted/i.test(error.message) || error.status === 429 || error.status >= 500;
+    const recoverable = error instanceof MaxTurnsExceededError || error instanceof ModelBehaviorError || isIncompleteModelResponse(error) ||
+      error instanceof ModelCallCapacityError || error.status === 429 || error.status >= 500;
     if (!useStandardPlatformDraft || !recoverable || unsupported.length) throw error;
   }
   signal?.throwIfAborted();
@@ -360,6 +364,6 @@ export async function proposeSpecDraft(runner, { instruction, originalInstructio
       });
     }
   }
-  if (!draft) throw new Error('规格草案还未准备好。已保留你的要求。');
+  if (!draft) throw new RunFailure('specification_draft_failed', '规格草案还未准备好。已保留你的要求。');
   return draft;
 }
