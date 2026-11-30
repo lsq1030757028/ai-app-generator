@@ -74,6 +74,7 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       onCheckpoint: (checkpoint) => repository.checkpoint(job.id, epoch, checkpoint),
       findToolReceipt: (callId, inputDigest) => repository.toolReceipt(job.id, epoch, callId, inputDigest),
       sourceBuild: baseline.sourceBuild,
+      sourceDraftRestored: baseline.sourceDraftRestored,
       sourceBuildLimit: baseline.sourceBuildLimit,
       sourceVerification: baseline.sourceVerification,
       retryEvidence: baseline.retryEvidence,
@@ -96,7 +97,10 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
   } catch (error) {
     if (!lifetime.aborted && !interrupted.signal.aborted) {
       try {
-        if (error instanceof ModelCallCapacityError && repository.deferForDailyCapacity(job.id, epoch, dailyLimit)) return;
+        if (error instanceof ModelCallCapacityError) {
+          if (repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit, { cachedBuildOnly: true })) return;
+          if (repository.deferForDailyCapacity(job.id, epoch, dailyLimit)) return;
+        }
         if (isIncompleteModelResponse(error)) {
           if (repository.continueSourceRun(job.id, epoch, job.checkpoint_digest, dailyLimit, { incompleteAfterModelCalls: job.used_model_calls })) return;
           repository.event(job.id, epoch, 'run.execution_stopped', { category: 'model_incomplete' });

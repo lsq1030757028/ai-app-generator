@@ -83,6 +83,23 @@ export function openRepository(directory, now = Date.now) {
       .map((row) => ({ ...row, payload: JSON.parse(row.payload) }));
   }
 
+  function builtDraft(task) {
+    if (!['queued', 'running', 'failed', 'cancelled'].includes(task.status)) return null;
+    const project = get('SELECT head_version_id, archived_at FROM projects WHERE id = ?', task.project_id);
+    if (!project || project.archived_at !== null) return null;
+    const queued = get("SELECT payload FROM run_events WHERE run_id = ? AND kind = 'run.queued' ORDER BY seq LIMIT 1", task.id);
+    const draftRunId = get('SELECT run_id FROM run_source_builds WHERE run_id = ?', task.id)?.run_id ??
+      (queued && JSON.parse(queued.payload).draftOriginRunId);
+    const cached = draftRunId && get(`SELECT b.* FROM run_source_builds b JOIN runs r ON r.id = b.run_id
+      WHERE b.run_id = ? AND r.project_id = ?`, draftRunId, task.project_id);
+    if (!cached) return null;
+    const build = objects.get(cached.build_digest);
+    if (build.status !== 'built' || cached.source_digest !== build.sourceDigest || digest(build.artifact) !== build.artifactDigest) return null;
+    const plan = task.plan_json && JSON.parse(task.plan_json);
+    return { build, buildDigest: cached.build_digest, originRunId: draftRunId, expectedHeadVersionId: task.expected_head_version_id,
+      canContinue: task.status === 'failed' && plan?.route === 'source' && !plan.transition && project.head_version_id === task.expected_head_version_id };
+  }
+
   function requireLease(runId, epoch) {
     const lease = get(`SELECT * FROM runs WHERE id = ? AND lease_epoch = ? AND status = 'running' AND lease_until > ?`,
       runId, epoch, now());
@@ -149,7 +166,10 @@ export function openRepository(directory, now = Date.now) {
     run('UPDATE projects SET archived_at = ? WHERE id = ?', archived ? project.archived_at ?? now() : null, project.id);
     run(`INSERT INTO project_lifecycle_revisions (project_id, revision) VALUES (?, 1)
       ON CONFLICT(project_id) DO UPDATE SET revision = revision + 1`, project.id);
-    if (archived) run('DELETE FROM preview_tickets WHERE version_id IN (SELECT id FROM versions WHERE project_id = ?)', project.id);
+    if (archived) {
+      run('DELETE FROM preview_tickets WHERE version_id IN (SELECT id FROM versions WHERE project_id = ?)', project.id);
+      run('DELETE FROM draft_preview_tickets WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)', project.id);
+    }
   }
 
   function writeCheckpoint(runId, epoch, { files, revision, previousRevision, callId, inputDigest }, specCandidate = null) {
@@ -266,7 +286,14 @@ export function openRepository(directory, now = Date.now) {
       return runEvents(runId, after);
     },
     runSnapshot(owner, runId) {
-      return transaction(() => ({ run: requireRun(owner, runId), events: runEvents(runId, 0) }), { readOnly: true });
+      return transaction(() => {
+        const task = requireRun(owner, runId);
+        const draft = builtDraft(task);
+        return { run: task, events: runEvents(runId, 0), ...(draft ? { draft: {
+          artifactDigest: draft.build.artifactDigest, sourceDigest: draft.build.sourceDigest,
+          expectedHeadVersionId: draft.expectedHeadVersionId, canContinue: draft.canContinue,
+        } } : {}) };
+      }, { readOnly: true });
     },
     activeRun(owner, projectId) {
       requireProject(owner, projectId);
@@ -290,12 +317,42 @@ export function openRepository(directory, now = Date.now) {
           downloadName: approvedPptxExport(objects.get(version.artifact_digest))?.fileName };
       });
     },
+    issueDraftTicket(owner, runId, expectedArtifactDigest) {
+      return transaction(() => {
+        const draft = builtDraft(requireRun(owner, runId));
+        if (!draft) throw new CommandError(404, 'Built draft unavailable');
+        if (expectedArtifactDigest && expectedArtifactDigest !== draft.build.artifactDigest) {
+          throw new CommandError(409, 'The draft has changed');
+        }
+        const token = randomBytes(32).toString('base64url');
+        const expiresAt = now() + 60_000;
+        run('DELETE FROM draft_preview_tickets WHERE expires_at <= ?', now());
+        run('INSERT INTO draft_preview_tickets VALUES (?, ?, ?, ?, ?)', digest(token), owner, runId, draft.buildDigest, expiresAt);
+        return { token, expiresAt };
+      });
+    },
+    draftSource(owner, runId, expectedSourceDigest) {
+      const draft = builtDraft(requireRun(owner, runId));
+      if (!draft) throw new CommandError(404, 'Built draft unavailable');
+      if (expectedSourceDigest && expectedSourceDigest !== draft.build.sourceDigest) {
+        throw new CommandError(409, 'The draft has changed');
+      }
+      return objects.get(draft.build.sourceDigest);
+    },
     ticketArtifact(token, { includeReadiness = false } = {}) {
       const row = get(`SELECT v.artifact_digest, v.report_digest, t.owner_id FROM preview_tickets t JOIN sessions s ON s.id = t.owner_id
         JOIN versions v ON v.id = t.version_id JOIN projects p ON p.id = v.project_id
         WHERE t.token_digest = ? AND t.expires_at > ? AND s.expires_at > ? AND p.archived_at IS NULL
         AND p.owner_id = t.owner_id`, digest(token), now(), now());
-      if (!row) throw new CommandError(404, 'Preview expired');
+      if (!row) {
+        const draft = get(`SELECT t.build_digest,t.owner_id FROM draft_preview_tickets t JOIN sessions s ON s.id=t.owner_id
+          JOIN runs r ON r.id=t.run_id JOIN projects p ON p.id=r.project_id
+          WHERE t.token_digest=? AND t.expires_at>? AND s.expires_at>? AND p.owner_id=t.owner_id AND p.archived_at IS NULL`, digest(token), now(), now());
+        if (!draft) throw new CommandError(404, 'Preview expired');
+        const { artifact, artifactDigest } = objects.get(draft.build_digest);
+        if (digest(artifact) !== artifactDigest) throw new CommandError(409, 'The built draft did not match its artifact');
+        return includeReadiness ? { artifact, readinessToken: previewReadinessToken(token, draft.owner_id) } : artifact;
+      }
       const artifact = objects.get(row.artifact_digest);
       if (!includeReadiness) return artifact;
       const report = objects.get(row.report_digest);
@@ -342,8 +399,8 @@ export function openRepository(directory, now = Date.now) {
           throw new CommandError(404, 'Base version not found');
         }
         if (mode === 'inspect' && !sourceBaseVersionId) throw new CommandError(409, 'A saved version is required for inspection');
-        if (retryOfRunId) {
-          const original = requireRun(owner, retryOfRunId);
+        const original = retryOfRunId ? requireRun(owner, retryOfRunId) : null;
+        if (original) {
           if (original.project_id !== projectId || !['failed', 'cancelled'].includes(original.status)) throw new CommandError(409, 'Invalid prior attempt');
           if (get('SELECT 1 FROM read_only_runs WHERE run_id = ?', original.id) && (mode !== 'inspect' || sourceBaseVersionId !== original.source_base_version_id)) {
             throw new CommandError(409, 'A retry must keep the original read-only operation and selected version');
@@ -355,12 +412,31 @@ export function openRepository(directory, now = Date.now) {
         const queue = get("SELECT count(*) AS total FROM runs WHERE status = 'queued'");
         if (ownerActive || queue.total >= 10) throw new CommandError(429, 'Run capacity reached');
         const id = randomUUID();
+        const previousPlan = original?.plan_json && JSON.parse(original.plan_json);
+        const restoreDraft = mode !== 'inspect' && original?.status === 'failed' && previousPlan?.route === 'source' && !previousPlan.transition &&
+          original.checkpoint_digest && original.instruction === instruction && original.source_base_version_id === sourceBaseVersionId &&
+          original.expected_head_version_id === expectedHeadVersionId;
+        const draft = restoreDraft ? builtDraft(original) : null;
+        const reclaimedSource = restoreDraft ? draft?.build.sourceDigest ?? original.checkpoint_digest : null;
         run(`INSERT INTO runs(id, project_id, request_id, request_digest, instruction, source_base_version_id,
-          expected_head_version_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)`,
-        id, projectId, requestId, requestDigest, instruction, sourceBaseVersionId, expectedHeadVersionId, now());
+          expected_head_version_id, status, created_at, plan_json, checkpoint_digest) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+          id, projectId, requestId, requestDigest, instruction, sourceBaseVersionId, expectedHeadVersionId, now(),
+          restoreDraft ? original.plan_json : null, reclaimedSource);
         if (mode === 'inspect') run('INSERT INTO read_only_runs (run_id) VALUES (?)', id);
         models.bind(owner, id);
-        appendEvent(id, 'run.queued', { ...(retryOfRunId ? { retryOfRunId } : {}), ...(mode === 'inspect' ? { mode } : {}) });
+        appendEvent(id, 'run.queued', { ...(retryOfRunId ? { retryOfRunId } : {}), ...(mode === 'inspect' ? { mode } : {}),
+          ...(restoreDraft ? { sourceDraftRestored: true } : {}), ...(draft ? { draftOriginRunId: draft.originRunId } : {}) });
+        if (restoreDraft) {
+          const answers = all('SELECT question_id FROM clarification_answers WHERE run_id = ?', original.id);
+          const answered = new Set(answers.map(({ question_id }) => question_id));
+          for (const { kind, payload } of runEvents(original.id, 0)) {
+            if (['clarification.requested', 'specification.confirmed'].includes(kind) && answered.has(payload.questionId)) {
+              appendEvent(id, kind, payload);
+            }
+          }
+          run(`INSERT INTO clarification_answers (run_id, question_id, request_id, answer)
+            SELECT ?, question_id, request_id, answer FROM clarification_answers WHERE run_id = ? ORDER BY rowid`, id, original.id);
+        }
         return requireRun(owner, id);
       });
     },
@@ -432,12 +508,12 @@ export function openRepository(directory, now = Date.now) {
         return true;
       });
     },
-    continueSourceRun(runId, epoch, startingRevision, dailyLimit, { incompleteAfterModelCalls, verificationGrowthOnly = false } = {}) {
+    continueSourceRun(runId, epoch, startingRevision, dailyLimit, { incompleteAfterModelCalls, verificationGrowthOnly = false, cachedBuildOnly = false } = {}) {
       return transaction(() => {
         const job = requireLease(runId, epoch);
         const plan = job.plan_json && JSON.parse(job.plan_json);
         const { day, runAvailable, dailyAvailable } = modelAllowance(job, dailyLimit);
-        if (!plan || (plan.route && plan.route !== 'source') || !job.checkpoint_digest || !runAvailable) return false;
+        if (!plan || (plan.route && plan.route !== 'source') || !job.checkpoint_digest) return false;
         const base = job.source_base_version_id && get('SELECT source_digest FROM versions WHERE id = ?', job.source_base_version_id);
         const project = get('SELECT head_version_id, archived_at FROM projects WHERE id = ?', job.project_id);
         const baseRevision = base?.source_digest ?? digest({});
@@ -445,6 +521,19 @@ export function openRepository(directory, now = Date.now) {
         if (project.archived_at || project.head_version_id !== job.expected_head_version_id) return false;
         const events = runEvents(runId, 0);
         const continuations = events.filter(isContinuation);
+        if (!verificationGrowthOnly && (cachedBuildOnly || !runAvailable || !dailyAvailable)) {
+          const cached = get('SELECT build_digest FROM run_source_builds WHERE run_id = ? AND source_digest = ?', runId, checkpoint);
+          const artifactDigest = cached && objects.get(cached.build_digest).artifactDigest;
+          const check = artifactDigest && events.findLast(({ kind, payload }) => kind === 'verification.completed' &&
+            payload.artifactDigest === artifactDigest && payload.requirementsDigest === plan.digest);
+          if (artifactDigest && (!check || check.payload.status === 'verified') &&
+              !continuations.some(({ payload }) => payload.cause === 'verify_cached_build' && payload.checkpointDigest === checkpoint)) {
+            run(`UPDATE runs SET status = 'queued', lease_until = NULL WHERE id = ?`, runId);
+            appendEvent(runId, 'run.progress', { phase: 'generation', state: 'continuing', cause: 'verify_cached_build', checkpointDigest: checkpoint });
+            return true;
+          }
+        }
+        if (cachedBuildOnly || !runAvailable) return false;
         const atBuildLimit = job.used_builds >= buildLimit(events);
         const growth = atBuildLimit && job.used_builds < initialBuildLimit + maxAcceptanceCases - 1 &&
           verificationGrowth(runId, checkpoint, plan, events);
@@ -531,6 +620,7 @@ export function openRepository(directory, now = Date.now) {
         project: { title: project.title, archived: Boolean(project.archived_at), headVersionId: project.head_version_id,
           selectedVersionId: base?.id, verifiedCases: base ? objects.get(base.report_digest).results.map(({ id, title, passed }) => ({ id, title, passed })) : [] },
         plan: job.plan_json ? JSON.parse(job.plan_json) : undefined,
+        sourceDraftRestored: events.some(({ kind, payload }) => kind === 'run.queued' && payload.sourceDraftRestored),
         sourceBuildLimit: Math.max(0, buildLimit(events) - job.used_builds),
         sourceBuild,
         sourceVerification: verification,

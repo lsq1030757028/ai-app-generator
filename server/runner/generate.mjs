@@ -1132,6 +1132,7 @@ export async function readRequestScope(runner, input, signal) {
       'Keep the already selected removalTargetAnswer when a later answer supplies only navigation. In removalNavigation list the visible navigation controls the user explicitly says to open first, in order, with each step backed by a verbatim quote from a user answer. Never add actions not requested by the user.',
       'When the user explicitly requires asking about a choice before proceeding, state that question unless the user already answered it. An ambiguous feature to be removed can also need a business question. Never treat clear instructions to confirm an already identified change as a business question. The host handles that consent separately.',
       'For a bare product category, ask one focused scope question and set clarificationKind to open_ended. In the same response provide applicationIdea with concrete input, workflow, and deliverable for a viable first version of this particular app. Present a product idea the user can adopt or edit. Do not turn applicationIdea into an assistant question or instructions to ask for a plan. Keep choices that were not stated as recommendations, not confirmed requirements.',
+      'The preview supports in-session application data. Do not suggest that records can be saved locally or recovered after reload. The workbench retains the generated project and its versions.',
       'If an essential fact must be chosen by the user before any useful proposal exists, set clarificationKind to essential_choice. Optionally put a single editable first-person answer example using a choice explicitly named in your question in suggestion. You must not confirm the user’s choice. Leave both optional fields empty when there is no clarification.',
       'Set delegateDraft true when the latest user message asks you to decide the specification or propose a product plan. A request to build as specified or an explicit selection of requirements is not delegation. If confirmedDraft is provided, it already records reviewed scope and must be treated as the user’s requirements. Ask again only for a genuinely unresolved decision not settled there.',
       'For countRestoreTargets, each item is {name, quote}. Identify every counter the user explicitly requires to update or restore on deselection. For quote copy a short contiguous user phrase verbatim containing uncheck, deselect, undo a selection or equivalent. Never quote an assistant question or paraphrase. Use the shortest exact distinguishing user name for each count. Use an empty name only for an unnamed count. If two named lists must both restore, both can cite the same collective quoted phrase. Return [] for ordinary counters, numeric scores, basic checkboxes, and separate reset buttons.',
@@ -1627,10 +1628,11 @@ async function inspectApplication(runner, instruction, workspace, projectFacts, 
 export async function generateApplication({ instruction, baseFiles = {}, previousPlan, projectFacts, acceptedPlan, baseRepresentation, specCheckpoint, readOnly, conversionAnswer,
   explicitChangeConfirmation, previousExport, allowExportRemoval, enableSpecs, checkpointSpec, reserve, onCheckpoint, findToolReceipt, readBaseArtifact, onPlan,
   originalInstruction = instruction, approvedPlan,
-  onEvent = async () => {}, signal, confirmedDraft, priorDraft, sourceBuild, sourceBuildLimit = 3, sourceVerification, retryEvidence, onSourceBuild, modelProfile }) {
-  const runner = createRunner(reserve, modelProfile);
+  onEvent = async () => {}, signal, confirmedDraft, priorDraft, sourceBuild, sourceDraftRestored, sourceBuildLimit = 3, sourceVerification, retryEvidence, onSourceBuild, modelProfile }) {
+  let runner;
+  const getRunner = () => runner ??= createRunner(reserve, modelProfile);
   const workspace = createWorkspace(baseFiles, onCheckpoint);
-  if (readOnly) return inspectApplication(runner, instruction, workspace, projectFacts, signal);
+  if (readOnly) return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
   if (conversionAnswer !== undefined && conversionAnswer !== '确认转换') return { status: 'failed', reason: '本次未确认源码转换，原规格版本保留。' };
   if (explicitChangeConfirmation === 'rejected') return { status: 'failed', reason: '本次修改未确认，已有版本保留。' };
   if (!acceptedPlan) await onEvent('run.progress', { phase: 'requirements', state: 'started' });
@@ -1640,7 +1642,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
     resetControls: baseRepresentation?.spec?.view.filter(({ kind, action }) => kind === 'button' &&
       baseRepresentation.spec.actions.some(({ id, kind }) => id === action && kind === 'reset-state')).map(({ label }) => label),
   };
-  const { plannedRemoval, ...proposal } = acceptedPlan ?? approvedPlan ?? await planRequirements(runner, { instruction, originalInstruction, previousPlan, previousExport, allowExportRemoval,
+  const { plannedRemoval, ...proposal } = acceptedPlan ?? approvedPlan ?? await planRequirements(getRunner(), { instruction, originalInstruction, previousPlan, previousExport, allowExportRemoval,
     confirmedDraft, priorDraft,
     confirmationReceived: explicitChangeConfirmation === 'confirmed', mustConfirm: explicitChangeConfirmation === 'required',
     knownRemovalControls: baseRepresentation?.spec.view.filter(({ kind }) => appSpecControlRoles[kind]).map(({ kind, label }) =>
@@ -1663,7 +1665,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
     await onEvent('requirements.adjustment_required', { category: plan.status, summary: plan.reason });
     return { status: 'failed', reason: plan.status === 'verification_limit' ? plan.reason : `应用运行环境暂不支持该需求。${plan.reason}` };
   }
-  if (plan.intent === 'inspect') return inspectApplication(runner, instruction, workspace, projectFacts, signal);
+  if (plan.intent === 'inspect') return inspectApplication(getRunner(), instruction, workspace, projectFacts, signal);
   if (plan.intent === 'archive' || plan.intent === 'restore') return { status: 'lifecycle', command: plan.intent };
   if (projectFacts?.archived) return { status: 'failed', reason: 'Restore the archived project before changing it' };
   if (!acceptedPlan && !approvedPlan && (explicitChangeConfirmation === 'required' || (plannedRemoval && projectFacts?.selectedVersionId))) {
@@ -1687,7 +1689,7 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   }
   if (plan.route === 'appspec' || plan.route === 'extension') {
     await onEvent('run.progress', { phase: 'generation', state: 'started' });
-    return generateSpecApplication({ runner, model, instruction, plan, toolchain, baseFiles, baseRepresentation,
+    return generateSpecApplication({ runner: getRunner(), model, instruction, plan, toolchain, baseFiles, baseRepresentation,
       specCheckpoint, checkpointSpec, reserve, onEvent, signal });
   }
 
@@ -1766,6 +1768,8 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
     digest(candidate.artifact) === candidate.artifactDigest;
   const segmentChecked = () => buildCount >= sourceBuildLimit && candidate?.sourceDigest === workspace.current().revision &&
     verification?.status === 'check_failed';
+  if (!candidate && sourceDraftRestored && !retryEvidence?.buildFailure) await buildWorkspace();
+  if (candidate && !verification) await verifyWorkspace();
   if (plan.route === 'source' && plan.routeReason === standardPlatformRoute && !previousPlan &&
       confirmedDraft && isUnspecifiedPlatformGameRequest([originalInstruction])) {
     const gameplay = plan.cases.flatMap(({ steps }) => steps).find(({ action }) => action === platformGameDelivery.action);
@@ -1798,7 +1802,9 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
       'You may be continuing the same task from a saved checkpoint. Read existing source before editing. Use supplied retryEvidence to change the actual failed behavior and avoid repeating a rejected diff or an unchanged build. When a diff was invalid, use the current full-file update instead.',
       'On repair after partial verification, preserve all checks that passed and make a targeted fix for the remaining ones. The host keeps the frozen plan and may start a new segment from the checked revision.',
       'The independent checks are immutable. Implement their interactions and expected business behavior along with all user requirements.',
-      'Use the case locators and option labels exactly. For an empty select step, keep an enabled option with value="" and a useful user-facing label. If two controls share a visible name, use the frozen unique test IDs or accessible names for actions on individual records.',
+      'Use the case locators and option labels exactly. For selects prefer a separate label with htmlFor matching the select ID. For an empty select step, keep an enabled option with value="" and a useful user-facing label. If two controls share a visible name, use the frozen unique test IDs or accessible names for actions on individual records.',
+      'When cases refer to numbered record IDs, assign the suffix once at creation using an increasing sequence starting at zero. Use that same suffix in every control and row ID for the record. Never derive identity from array position, sorting, deletion, or filtering.',
+      'Keep exact amount assertions visible as their own text. If amounts also have signs, currency or units, put those decorations outside the text element used for the numeric amount; keep the correct business meaning visible to users.',
       'If appScope is provided, implement its required application features. Workbench delivery of same-version source and acceptance belongs to the workbench, unless the user explicitly required those receipts as part of the generated application itself.',
       'Set readyToVerify to true only after all source files and their imports are in the same or a previous patch. If staging multiple patches, use false until the last one. A ready patch builds and runs the frozen checks. Repair the actual diagnostics. Use a single atomic patch when the complete change fits.',
       'Only finish after the current revision passes verification or a real inability to proceed.',
@@ -1818,7 +1824,8 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
   if (!hasVerifiedCandidate() && !segmentChecked()) {
     await onEvent('run.progress', { phase: 'generation', state: 'started' });
     try {
-      response = await runner.run(generator, JSON.stringify({ instruction, plan, retryEvidence, appScope }), { maxTurns: 10, signal });
+      response = await getRunner().run(generator, JSON.stringify({ instruction, plan, retryEvidence, appScope,
+        ...(verification?.status === 'check_failed' ? { currentVerification: verification.results } : {}) }), { maxTurns: 10, signal });
     } catch (error) {
       if (!(error instanceof MaxTurnsExceededError || isIncompleteModelResponse(error)) || (!hasVerifiedCandidate() && !segmentChecked())) throw error;
     }

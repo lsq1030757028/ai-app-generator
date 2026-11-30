@@ -183,3 +183,11 @@ CREATE TABLE IF NOT EXISTS preview_tickets (
   version_id TEXT NOT NULL REFERENCES versions(id),
   expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS draft_preview_tickets (
+  token_digest TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES sessions(id),
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  build_digest TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);

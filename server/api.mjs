@@ -165,8 +165,19 @@ server.get(`${apiPrefix}/projects/:id/run-requests/:requestId`, (request) => {
   return run ? { run: viewRun(run), requestDigest: run.request_digest } : { run: null };
 });
 server.get(`${apiPrefix}/runs/:id`, (request) => {
-  const { run, events } = repository.runSnapshot(request.appSession, request.params.id);
-  return { ...viewRun(run), events };
+  const { run, events, draft } = repository.runSnapshot(request.appSession, request.params.id);
+  return { ...viewRun(run), events, ...(draft ? { draft } : {}) };
+});
+server.post(`${apiPrefix}/runs/:id/draft-preview-ticket`, (request) => {
+  const artifactDigest = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(request.query.artifactDigest);
+  const { token, expiresAt } = repository.issueDraftTicket(request.appSession, requestId.parse(request.params.id), artifactDigest);
+  return { url: new URL(`/p/${token}/index.html`, previewOrigin).href, expiresAt };
+});
+server.get(`${apiPrefix}/runs/:id/draft-source`, (request, reply) => {
+  const id = requestId.parse(request.params.id);
+  const sourceDigest = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(request.query.sourceDigest);
+  const files = repository.draftSource(request.appSession, id, sourceDigest);
+  return reply.header('Content-Disposition', `attachment; filename="draft-${id}.json"`).send(files);
 });
 server.get(`${apiPrefix}/runs/:id/questions/:questionId/answer-requests/:requestId`, (request) => repository.answerRequest(
   request.appSession, request.params.id, requestId.parse(request.params.questionId), requestId.parse(request.params.requestId),

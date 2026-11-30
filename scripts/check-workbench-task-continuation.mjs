@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MaxTurnsExceededError, ModelBehaviorError } from '@openai/agents';
 import { digest } from '../server/runner/contracts.mjs';
-import { generateApplication } from '../server/runner/generate.mjs';
+import { generateApplication, ModelCallCapacityError } from '../server/runner/generate.mjs';
 import { openRepository } from '../server/storage/repository.mjs';
 import { executeRun } from '../server/worker-execution.mjs';
 
@@ -38,7 +38,7 @@ assert.equal(repository.answers(task.id).length, 2);
 assert.equal(repository.answers(task.id).at(-1).confirmedDraft.features[1], '导出 PPTX');
 
 const running = repository.claim();
-const plan = { digest: digest('frozen acceptance'), goal: 'PPT 工具', cases: [{ id: 'R1' }] };
+const plan = { route: 'source', digest: digest('frozen acceptance'), goal: 'PPT 工具', cases: [{ id: 'R1' }] };
 const files = { 'src/main.tsx': 'export const ppt = true;' };
 const revision = digest(files);
 repository.savePlan(task.id, running.lease_epoch, plan);
@@ -66,6 +66,32 @@ const lifetime = new AbortController().signal;
 const artifact = { 'index.html': '<p>Verified presentation</p>', 'app.js': '' };
 const build = { status: 'built', artifact, artifactDigest: digest(artifact), sourceDigest: revision, configDigest: digest('pinned config') };
 const verified = { status: 'verified', artifactDigest: build.artifactDigest, requirementsDigest: plan.digest, results: [{ id: 'R1', passed: true }] };
+const capacityRepository = openRepository(mkdtempSync(join(tmpdir(), 'appgen-cached-capacity-')));
+const capacityOwner = capacityRepository.createSession();
+const capacityProject = capacityRepository.createProject(capacityOwner, 'Cached application');
+const capacityRun = capacityRepository.enqueue(capacityOwner, capacityProject.id, {
+  requestId: randomUUID(), sourceBaseVersionId: null, expectedHeadVersionId: null, instruction: 'Verify a completed build',
+});
+const capacityJob = capacityRepository.claim();
+capacityRepository.savePlan(capacityRun.id, capacityJob.lease_epoch, plan);
+capacityRepository.checkpoint(capacityRun.id, capacityJob.lease_epoch, { files, revision, previousRevision: digest({}) });
+capacityRepository.saveSourceBuild(capacityRun.id, capacityJob.lease_epoch, build);
+assert.equal(capacityRepository.runSnapshot(capacityOwner, capacityRun.id).draft.canContinue, false);
+assert.throws(() => capacityRepository.issueDraftTicket(capacityOwner, capacityRun.id, digest('older candidate')), { statusCode: 409 });
+assert.throws(() => capacityRepository.draftSource(capacityOwner, capacityRun.id, digest('older source')), { statusCode: 409 });
+const activeTicket = capacityRepository.issueDraftTicket(capacityOwner, capacityRun.id, build.artifactDigest);
+for (let i = 0; i < 20; i += 1) assert.equal(capacityRepository.reserve(capacityRun.id, capacityJob.lease_epoch, 'model', 60), true);
+await executeRun(capacityJob, { repository: capacityRepository, dailyLimit: 60, lifetime,
+  generate() { throw new ModelCallCapacityError(); } });
+assert.equal(capacityRepository.run(capacityOwner, capacityRun.id).status, 'queued');
+assert.deepEqual(capacityRepository.ticketArtifact(activeTicket.token), artifact);
+assert.equal(capacityRepository.runSnapshot(capacityOwner, capacityRun.id).draft.artifactDigest, build.artifactDigest);
+const verificationOnly = capacityRepository.claim();
+assert.equal(verificationOnly.used_model_calls, 20);
+assert.equal(capacityRepository.baseline(verificationOnly).sourceBuild.artifactDigest, build.artifactDigest);
+assert.equal(capacityRepository.continueSourceRun(capacityRun.id, verificationOnly.lease_epoch, revision, 60, { cachedBuildOnly: true }), false);
+capacityRepository.close();
+
 const priorCredential = process.env.DEEPSEEK_API_KEY;
 const progressEvents = [];
 try {
@@ -94,6 +120,44 @@ await executeRun(continued, { repository, dailyLimit: 20, lifetime, async genera
 } });
 assert.equal(repository.run(owner, task.id).status, 'failed');
 assert.doesNotMatch(repository.events(owner, task.id, 0).at(-1).payload.reason, /budget|Max turns/iu);
+assert.equal(repository.project(owner, project.id).head_version_id, null);
+
+assert.deepEqual(repository.runSnapshot(owner, task.id).draft, {
+  artifactDigest: build.artifactDigest, sourceDigest: revision, expectedHeadVersionId: null, canContinue: true,
+});
+const otherOwner = repository.createSession();
+assert.throws(() => repository.issueDraftTicket(otherOwner, task.id), { statusCode: 404 });
+assert.throws(() => repository.draftSource(otherOwner, task.id), { statusCode: 404 });
+assert.deepEqual(repository.draftSource(owner, task.id), files);
+const draftTicket = repository.issueDraftTicket(owner, task.id);
+assert.deepEqual(repository.ticketArtifact(draftTicket.token), artifact);
+repository.setArchived(owner, project.id, true);
+assert.throws(() => repository.ticketArtifact(draftTicket.token), { statusCode: 404 });
+assert.equal(repository.runSnapshot(owner, task.id).draft, undefined);
+repository.setArchived(owner, project.id, false);
+assert.throws(() => repository.ticketArtifact(draftTicket.token), { statusCode: 404 });
+const reopenedDraft = repository.issueDraftTicket(owner, task.id);
+const resumeDraft = repository.enqueue(owner, project.id, {
+  requestId: randomUUID(), retryOfRunId: task.id, sourceBaseVersionId: null, expectedHeadVersionId: null,
+  instruction: repository.run(owner, task.id).instruction,
+});
+const draftJob = repository.claim();
+assert.equal(draftJob.id, resumeDraft.id);
+assert.deepEqual(repository.baseline(draftJob).plan, plan);
+assert.deepEqual(repository.baseline(draftJob).files, files);
+assert.deepEqual(repository.answers(resumeDraft.id), repository.answers(task.id));
+assert.deepEqual(repository.ticketArtifact(reopenedDraft.token), artifact);
+await executeRun(draftJob, { repository, dailyLimit: 20, lifetime, async generate() { throw new Error('Retry failed before verification'); } });
+assert.deepEqual(repository.runSnapshot(owner, resumeDraft.id).draft, repository.runSnapshot(owner, task.id).draft);
+const retryAgain = repository.enqueue(owner, project.id, {
+  requestId: randomUUID(), retryOfRunId: resumeDraft.id, sourceBaseVersionId: null, expectedHeadVersionId: null,
+  instruction: repository.run(owner, task.id).instruction,
+});
+await executeRun(repository.claim(), { repository, dailyLimit: 20, lifetime, async generate({ confirmedDraft }) {
+  assert.deepEqual(confirmedDraft.features, ['添加标题', '导出 PPTX']);
+  throw new Error('Second retry failed before verification');
+} });
+assert.deepEqual(repository.ticketArtifact(repository.issueDraftTicket(owner, retryAgain.id).token), artifact);
 assert.equal(repository.project(owner, project.id).head_version_id, null);
 
 const next = repository.enqueue(owner, project.id, { requestId: randomUUID(), sourceBaseVersionId: null, expectedHeadVersionId: null, instruction: '以同一个任务接续' });

@@ -71,6 +71,26 @@ function locate(frame, target) {
   }
 }
 
+async function locateStepTarget(frame, target) {
+  const locator = locate(frame, target);
+  if (target.by !== 'label' || await locator.count()) return locator;
+
+  // A select inside its native label also contributes its option text to getByLabel.
+  // Match the actual associated label, excluding only the select's own descendants.
+  const selects = frame.locator('select');
+  const indices = await selects.evaluateAll((elements, name) => elements.flatMap((select, index) => {
+    if (select.hasAttribute('aria-label') || select.hasAttribute('aria-labelledby')) return [];
+    const matches = Array.from(select.labels ?? []).some((label) => {
+      if (!label.contains(select)) return false;
+      const copy = label.cloneNode(true);
+      copy.querySelectorAll('select').forEach((element) => element.remove());
+      return copy.textContent.replace(/\s+/gu, ' ').trim() === name;
+    });
+    return matches ? [index] : [];
+  }), target.name);
+  return indices.length === 1 ? selects.nth(indices[0]) : locator;
+}
+
 function xmlElements(source, tagName) {
   const result = [];
   const pending = [typeof source === 'string' ? parseFragment(source) : source];
@@ -311,7 +331,7 @@ async function perform(frame, step, page, clockTime, layoutObserver) {
   const appendOutput = previewOutput && [pptxPreviewTestIds.appendHeading, pptxPreviewTestIds.appendBody].includes(step.target.name);
   const target = previewOutput && !appendOutput
     ? frame.getByTestId(pptxPreviewLandmark).getByTestId(step.target.name).first()
-    : locate(frame, step.target);
+    : await locateStepTarget(frame, step.target);
   switch (step.action) {
     case 'platformer-play': return verifyPlatformPlay(target, page.keyboard, step.value === '' ? undefined : Number(step.value));
     case 'click': await target.click(); return;

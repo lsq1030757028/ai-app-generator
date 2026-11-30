@@ -260,7 +260,7 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
   const inspectedVersion = versions.find(({ id }) => id === inspection?.versionId);
   const recovery = status === 'failed' || status === 'cancelled';
   let title = statusLabels[status] ?? '下一步描述应用';
-  if (status === 'failed') title = failureTitle(run);
+  if (status === 'failed') title = run.draft ? '已生成待验收草稿' : failureTitle(run);
   if (status === 'succeeded' && committedVersion) title = '已提交可用版本';
   if (status === 'succeeded' && !committedVersion) title = commitEvent ? '运行已完成，正在核对交付版本' : '本次运行已结束，未提交新版本';
   if (inspection) title = '查询结果';
@@ -269,7 +269,8 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
   if (paused) title = '任务已暂停';
   if (connection) title = '运行状态待核对';
   const progress = run?.events?.findLast(({ kind }) => kind === 'run.progress')?.payload;
-  const recentCheck = status === 'failed' && run?.events?.findLast(({ kind }) => kind === 'verification.completed')?.payload;
+  const recentCheck = status === 'failed' && run?.events?.findLast(({ kind, payload }) =>
+    kind === 'verification.completed' && (!run.draft || run.draft.artifactDigest === payload.artifactDigest))?.payload;
   const showRecentCheck = recentCheck?.status === 'check_failed' && Array.isArray(recentCheck.results) && recentCheck.results.length > 0;
   const adjustment = status === 'failed' && run?.events?.findLast(({ kind }) => kind === 'requirements.adjustment_required')?.payload;
   const reason = status === 'failed' ? failureReason(run) : '';
@@ -288,7 +289,8 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
       {showRecentCheck && <p>已通过 {recentCheck.results.filter(({ passed }) => passed).length}/{recentCheck.results.length} 项检查。可查看过程记录中的结果。</p>}
       {!connection && paused && <p>{status === 'queued' ? '任务进展已保留。服务恢复后会自动继续。' : '任务进展已保留。可以核对状态。'}</p>}
       {adjustmentDetail && <p>{adjustmentDetail}</p>}
-      {recovery && <p>{project.head_version_id ? '上一可用版本仍可查看。' : '当前还没有可用版本。'} 原需求已保留，编辑后可以发起一次新运行。</p>}
+      {recovery && <p>{run.draft ? (run.draft.canContinue ? '可以打开草稿，也可以继续修复。' : '可以打开草稿查看本次结果。') :
+        `${project.head_version_id ? '上一可用版本仍可查看。' : '当前还没有可用版本。'} 原需求已保留，编辑后可以发起一次新运行。`}</p>}
       {!run && <p>描述应用要给谁使用、需要完成什么，以及必须遵守的规则。</p>}
     </div>
     {run && confirmedAt && <p className="saved-status">状态核对于 <time dateTime={confirmedAt.toISOString()}>{confirmedAt.toLocaleTimeString('zh-CN')}</time>。</p>}
@@ -298,6 +300,36 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
       <button type="button" className="secondary" onClick={check}>核对运行状态</button>
     </div>}
   </div>;
+}
+
+function BuiltDraft({ run, disabled, onContinue }) {
+  const [ticket, setTicket] = useState(null);
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState('');
+  const lastCheck = run.events.findLast(({ kind, payload }) => kind === 'verification.completed' &&
+    payload.artifactDigest === run.draft.artifactDigest)?.payload;
+  async function open() {
+    setOpening(true);
+    setError('');
+    try { setTicket(await post(`/runs/${run.id}/draft-preview-ticket?artifactDigest=${run.draft.artifactDigest}`)); }
+    catch { setError('暂时打不开草稿，请重试。'); }
+    finally { setOpening(false); }
+  }
+  return <section className="preview" aria-labelledby="built-draft-heading">
+    <div className="preview-bar"><h3 id="built-draft-heading">待验收草稿</h3></div>
+    <p className="preview-version">{Array.isArray(lastCheck?.results)
+      ? `已通过 ${lastCheck.results.filter(({ passed }) => passed).length}/${lastCheck.results.length} 项检查，尚待正式验收。`
+      : '已构建可预览应用，尚未完成检查。'}</p>
+    {ticket && <iframe key={ticket.url} title="待验收应用" src={ticket.url} sandbox={defaultFrameSandbox} referrerPolicy="no-referrer" />}
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="preview-actions">
+      <button type="button" className="secondary" disabled={opening} onClick={open}>
+        {opening ? '正在打开…' : ticket ? '重新加载草稿' : '打开草稿预览'}
+      </button>
+      <a href={`${apiPrefix}/runs/${run.id}/draft-source?sourceDigest=${run.draft.sourceDigest}`}>下载草稿源码</a>
+      {run.draft.canContinue && <button type="button" disabled={disabled} onClick={onContinue}>继续修复草稿</button>}
+    </div>
+  </section>;
 }
 
 function RunHistory({ run, label = '本次需求与过程记录' }) {
@@ -608,6 +640,7 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
   const [savingDraft, setSavingDraft] = useState(false);
   const [confirmedAt, setConfirmedAt] = useState(null);
   const [retryHistory, setRetryHistory] = useState(null);
+  const [previousBuiltDraft, setPreviousBuiltDraft] = useState(null);
   const [viewedProposalPreview, setViewedProposalPreview] = useState(null);
   const sequence = useRef(0);
   const knownHead = useRef(null);
@@ -647,6 +680,8 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
   const composerPending = pending && pending.kind !== 'generate' && !(awaiting && pending.kind === 'answer' && pending.body.questionId !== run.questionId);
   const proposalReadOnly = !reviewingDraft || Boolean(sending) || Boolean(pending) || runDetailsUnavailable;
   const retryOfRunId = run?.events?.find(({ kind }) => kind === 'run.queued')?.payload.retryOfRunId;
+  const draftResult = run?.draft ? run : (running || ['failed', 'cancelled'].includes(run?.status)) &&
+    previousBuiltDraft?.id === retryOfRunId ? previousBuiltDraft : null;
   const retainedAnswers = Object.entries(drafts).filter(([key, text]) => key.startsWith('answer:') && key !== draftKey && Boolean(text));
   const retainedGoals = Object.entries(drafts).filter(([key, text]) => key.startsWith('instruction:submitted:') && Boolean(text));
   const canReleaseGenerationConflict = pending?.kind === 'generate' && generationConflict === (pending.token ?? pending.body.requestId);
@@ -873,6 +908,15 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
     }
     return original;
   }
+
+  useEffect(() => {
+    if (!retryOfRunId || run.status === 'succeeded') return;
+    let active = true;
+    void readRecoveryRun(retryOfRunId, workspaceEpoch).then((original) => {
+      if (active && original.draft) setPreviousBuiltDraft(original);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [id, retryOfRunId, run?.status === 'succeeded', workspaceEpoch]);
 
   async function showRetryHistory() {
     try {
@@ -1174,6 +1218,15 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
     composer.current?.focus();
   }
 
+  function continueBuiltDraft() {
+    if (!draftResult?.draft.canContinue || running || gate.current || pending || sending || runDetailsUnavailable || archived) return;
+    setPreviousBuiltDraft(draftResult);
+    submitRun({ kind: 'generate', runId, epoch: workspaceEpoch, body: {
+      requestId: crypto.randomUUID(), sourceBaseVersionId: draftResult.sourceBaseVersionId,
+      expectedHeadVersionId: draftResult.draft.expectedHeadVersionId, instruction: draftResult.instruction, retryOfRunId: draftResult.id,
+    } });
+  }
+
   function cancel(operation = { kind: 'cancel', runId, epoch: workspaceEpoch, body: { requestId: crypto.randomUUID() } }, replay = false) {
     void perform('cancel', () => post(`/runs/${operation.runId}/cancel`, operation.body, operation.epoch), () => {}, operation, replay);
   }
@@ -1301,10 +1354,12 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
           <button type="button" className="secondary" aria-pressed={viewingDraft} onClick={() => setViewedProposalPreview(null)}>方案草案</button>
           <button type="button" className="secondary" aria-pressed={!viewingDraft} onClick={() => setViewedProposalPreview(proposalKey)}>应用预览</button>
         </div>}
-        <div hidden={viewingDraft}>
+        <div hidden={viewingDraft || Boolean(!revision && draftResult && !archived)}>
           <Preview key={`${revision ?? 'empty'}:${archived}`} versions={versions} revision={revision} setRevision={selectRevision} project={project}
             building={!connectedIssue && !runDetailsUnavailable && !runPaused(run) && ['queued', 'running'].includes(run?.status)} />
         </div>
+        {draftResult && !archived && <BuiltDraft key={`${draftResult.id}:${draftResult.draft.artifactDigest}`} run={draftResult}
+          disabled={Boolean(running || pending || sending || runDetailsUnavailable)} onContinue={continueBuiltDraft} />}
         {proposal && <div hidden={!viewingDraft}>
           <SpecDraft key={proposalKey} proposal={proposal.draft} values={proposalFields}
             onEdit={(field, value) => updateDraft(`${proposalKey}:${field}`, value)} onAdjust={() => composer.current?.focus()}
