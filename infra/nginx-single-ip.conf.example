@@ -1,0 +1,39 @@
+server {
+    listen 8444 ssl;
+    server_name 203.0.113.10;
+
+    ssl_certificate /etc/ssl/appgen-ip/fullchain.pem;
+    ssl_certificate_key /etc/ssl/appgen-ip/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:4178;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
+
+server {
+    listen 8445 ssl;
+    server_name 203.0.113.10;
+
+    ssl_certificate /etc/ssl/appgen-ip/fullchain.pem;
+    ssl_certificate_key /etc/ssl/appgen-ip/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location ^~ /p/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:4179;
+        proxy_set_header Host $http_host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Cookie "";
+        proxy_set_header Authorization "";
+        proxy_hide_header Set-Cookie;
+    }
+
+    location / {
+        return 404;
+    }
+}

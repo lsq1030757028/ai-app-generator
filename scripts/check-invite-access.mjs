@@ -34,6 +34,12 @@ try {
   assert.equal((await fetch(`${origin}/api/model-settings`)).status, 401);
   assert.equal((await fetch(`${origin}/api/access`, { method: 'POST', headers: { Origin: 'https://other.invalid', 'Content-Type': 'application/json' },
     body: JSON.stringify({ code: owner }) })).status, 403);
+  for (const path of ['/%61pi/access', '/api/%61ccess']) {
+    const encoded = await fetch(`${origin}${path}`, { method: 'POST',
+      headers: { Origin: 'https://other.invalid', 'Content-Type': 'application/json' }, body: JSON.stringify({ code: owner }) });
+    assert.ok(encoded.status === 403 || encoded.status === 404);
+    assert.equal(encoded.headers.has('set-cookie'), false);
+  }
   browser = await chromium.launch({ channel: 'chrome', headless: true });
   const ownContext = await browser.newContext();
   const ownPage = await ownContext.newPage();

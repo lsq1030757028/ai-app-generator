@@ -1,5 +1,5 @@
 import Fastify from 'fastify';
-import { dataDirectory, previewListenPort, previewOrigin, webOrigin } from './config.mjs';
+import { dataDirectory, previewListenPort, previewOrigin, singleIp, webOrigin } from './config.mjs';
 import { previewAsset, readyFile } from './runner/preview-entry.mjs';
 import { mediaTypes } from './runner/preview-policy.mjs';
 import { openRepository } from './storage/repository.mjs';
@@ -11,6 +11,7 @@ server.addHook('onRequest', async (request, reply) => {
   reply.header('Cache-Control', 'no-store');
   reply.header('Referrer-Policy', 'no-referrer');
   reply.header('X-Content-Type-Options', 'nosniff');
+  if (singleIp && (request.headers.cookie || request.headers.authorization)) return reply.code(404).send();
   if (request.method === 'HEAD') {
     if (request.headers.host !== previewOrigin.host || request.headers.origin !== webOrigin.origin) return reply.code(404).send();
     reply.header('Access-Control-Allow-Origin', webOrigin.origin);

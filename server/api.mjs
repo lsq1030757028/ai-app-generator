@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import Fastify from 'fastify';
 import { z } from 'zod';
-import { dataDirectory, localEnvironmentModel, previewOrigin, webListenPort, webOrigin } from './config.mjs';
+import { apiPrefix, dataDirectory, localEnvironmentModel, previewOrigin, singleIp, webListenPort, webOrigin } from './config.mjs';
 import { checkDeepSeekKey } from './model-provider.mjs';
 import { loadInvites } from './invite-access.mjs';
 import { digest } from './runner/contracts.mjs';
@@ -26,8 +26,9 @@ const lifecycleInput = z.object({ requestId, expectedRevision: z.number().int().
 const frontend = resolve('dist');
 const workspaceEpoch = (session) => digest({ scope: 'workbench-recovery-v1', session });
 const secure = webOrigin.protocol === 'https:' ? '; Secure' : '';
-const accessCookie = secure ? '__Host-appgen_access' : 'appgen_access';
-const cookie = (name, value, age) => `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure}`;
+const accessCookie = singleIp ? '__Secure-appgen_ip_access' : secure ? '__Host-appgen_access' : 'appgen_access';
+const cookiePath = singleIp ? `${apiPrefix}/` : '/';
+const cookie = (name, value, age) => `${name}=${value}; Path=${cookiePath}; HttpOnly; SameSite=Lax; Max-Age=${age}${secure}`;
 const tokenFrom = (request) => request.headers.cookie?.match(new RegExp(`(?:^|;\\s*)${accessCookie}=([a-f0-9-]+)(?:;|$)`, 'u'))?.[1];
 let invitationWindow = 0;
 let verifyingInvitations = 0;
@@ -57,12 +58,13 @@ function viewProject(project) {
 
 server.addHook('onRequest', async (request, reply) => {
   if (request.headers.host !== webOrigin.host) throw new CommandError(403, 'Invalid host');
-  if (!request.url.startsWith('/api/')) return;
+  const route = request.routeOptions.url;
+  if (!route?.startsWith(`${apiPrefix}/`)) return;
   if (!['GET', 'HEAD'].includes(request.method) && request.headers.origin !== webOrigin.origin) {
     throw new CommandError(403, 'Invalid request origin');
   }
   reply.header('Cache-Control', 'no-store');
-  if (request.url.split('?')[0] === '/api/access') return;
+  if (route === `${apiPrefix}/access`) return;
   request.inviteToken = invites ? tokenFrom(request) : undefined;
   let session = invites ? repository.inviteSession(request.inviteToken)?.owner_id
     : request.headers.cookie?.match(/(?:^|;\s*)app_session=([a-f0-9-]+)(?:;|$)/)?.[1];
@@ -80,8 +82,8 @@ server.addHook('onRequest', async (request, reply) => {
 });
 
 const accessState = (owner) => ({ required: Boolean(invites), workspace: owner ? workspaceEpoch(owner) : null });
-server.get('/api/access', (request) => accessState(invites && repository.inviteSession(tokenFrom(request))?.owner_id));
-server.post('/api/access', async (request, reply) => {
+server.get(`${apiPrefix}/access`, (request) => accessState(invites && repository.inviteSession(tokenFrom(request))?.owner_id));
+server.post(`${apiPrefix}/access`, async (request, reply) => {
   if (!invites) return accessState();
   const { code } = z.strictObject({ code: boundedText(128) }).parse(request.body);
   if (Date.now() >= invitationWindow) {
@@ -103,77 +105,77 @@ server.post('/api/access', async (request, reply) => {
   reply.header('Set-Cookie', cookie(accessCookie, token, 604800));
   return accessState(owner);
 });
-server.delete('/api/access', (request, reply) => {
+server.delete(`${apiPrefix}/access`, (request, reply) => {
   repository.closeInvite(tokenFrom(request));
   reply.header('Set-Cookie', cookie(accessCookie, '', 0));
   return accessState();
 });
 
-server.get('/api/session', (request) => ({ epoch: workspaceEpoch(request.appSession) }));
+server.get(`${apiPrefix}/session`, (request) => ({ epoch: workspaceEpoch(request.appSession) }));
 const modelSettings = (owner) => repository.models.view(owner, environmentModels);
-server.get('/api/model-settings', (request) => modelSettings(request.appSession));
-server.post('/api/model-settings/keys', (request, reply) => {
+server.get(`${apiPrefix}/model-settings`, (request) => modelSettings(request.appSession));
+server.post(`${apiPrefix}/model-settings/keys`, (request, reply) => {
   const { label, key } = modelKeyInput.parse(request.body);
   repository.models.add(request.appSession, label, key);
   return reply.code(201).send(modelSettings(request.appSession));
 });
-server.post('/api/model-settings/keys/:id/check', async (request) => {
+server.post(`${apiPrefix}/model-settings/keys/:id/check`, async (request) => {
   const id = requestId.parse(request.params.id);
   const { checkId, secret } = repository.models.startCheck(request.appSession, id);
   repository.models.finishCheck(request.appSession, id, checkId, await checkDeepSeekKey(secret));
   return modelSettings(request.appSession);
 });
-server.delete('/api/model-settings/keys/:id', (request) => {
+server.delete(`${apiPrefix}/model-settings/keys/:id`, (request) => {
   repository.models.remove(request.appSession, requestId.parse(request.params.id));
   return modelSettings(request.appSession);
 });
-server.put('/api/model-settings/selection', (request) => {
+server.put(`${apiPrefix}/model-settings/selection`, (request) => {
   const { credentialId, model } = modelSelection.parse(request.body);
   repository.models.select(request.appSession, credentialId, model, environmentModels);
   return modelSettings(request.appSession);
 });
-server.get('/api/projects', (request) => repository.projects(request.appSession).map(viewProject));
-server.post('/api/projects', (request, reply) => {
+server.get(`${apiPrefix}/projects`, (request) => repository.projects(request.appSession).map(viewProject));
+server.post(`${apiPrefix}/projects`, (request, reply) => {
   const body = projectInput.parse(request.body);
   return reply.code(201).send(viewProject(repository.createProject(request.appSession, body.title, body.requestId)));
 });
-server.get('/api/projects/requests/:requestId', (request) => ({
+server.get(`${apiPrefix}/projects/requests/:requestId`, (request) => ({
   project: viewProject(repository.projectCreateRequest(request.appSession, requestId.parse(request.params.requestId))),
 }));
-server.get('/api/projects/:id', (request) => {
+server.get(`${apiPrefix}/projects/:id`, (request) => {
   const { project, ...runtime } = repository.projectSnapshot(request.appSession, request.params.id);
   return { ...viewProject(project), ...runtime };
 });
-server.get('/api/projects/:id/versions', (request) => repository.versions(request.appSession, request.params.id));
+server.get(`${apiPrefix}/projects/:id/versions`, (request) => repository.versions(request.appSession, request.params.id));
 for (const [command, archived] of [['archive', true], ['restore', false]]) {
-  server.post(`/api/projects/:id/${command}`, (request) => {
+  server.post(`${apiPrefix}/projects/:id/${command}`, (request) => {
     const operation = lifecycleInput.parse(request.body);
     return viewProject(repository.setArchived(request.appSession, request.params.id, archived, operation));
   });
 }
-server.get('/api/projects/:id/lifecycle-requests/:requestId', (request) => repository.lifecycleRequest(
+server.get(`${apiPrefix}/projects/:id/lifecycle-requests/:requestId`, (request) => repository.lifecycleRequest(
   request.appSession, request.params.id, requestId.parse(request.params.requestId),
 ));
 // The 8,000 UTF-16 units allowed by runInput can occupy six JSON bytes each.
-server.post('/api/projects/:id/runs', { bodyLimit: 64 * 1024 }, (request, reply) => reply.code(202).send(viewRun(repository.enqueue(
+server.post(`${apiPrefix}/projects/:id/runs`, { bodyLimit: 64 * 1024 }, (request, reply) => reply.code(202).send(viewRun(repository.enqueue(
   request.appSession, request.params.id, runInput.parse(request.body),
 ))));
-server.get('/api/projects/:id/run-requests/:requestId', (request) => {
+server.get(`${apiPrefix}/projects/:id/run-requests/:requestId`, (request) => {
   const run = repository.runRequest(request.appSession, request.params.id, requestId.parse(request.params.requestId));
   return run ? { run: viewRun(run), requestDigest: run.request_digest } : { run: null };
 });
-server.get('/api/runs/:id', (request) => {
+server.get(`${apiPrefix}/runs/:id`, (request) => {
   const { run, events } = repository.runSnapshot(request.appSession, request.params.id);
   return { ...viewRun(run), events };
 });
-server.get('/api/runs/:id/questions/:questionId/answer-requests/:requestId', (request) => repository.answerRequest(
+server.get(`${apiPrefix}/runs/:id/questions/:questionId/answer-requests/:requestId`, (request) => repository.answerRequest(
   request.appSession, request.params.id, requestId.parse(request.params.questionId), requestId.parse(request.params.requestId),
 ));
-server.post('/api/runs/:id/answer', (request) => viewRun(repository.answer(
+server.post(`${apiPrefix}/runs/:id/answer`, (request) => viewRun(repository.answer(
   request.appSession, request.params.id, answerInput.parse(request.body),
 )));
-server.post('/api/runs/:id/cancel', (request) => viewRun(repository.cancel(request.appSession, request.params.id, cancelInput.parse(request.body ?? {}).requestId)));
-server.get('/api/runs/:id/events', (request, reply) => {
+server.post(`${apiPrefix}/runs/:id/cancel`, (request) => viewRun(repository.cancel(request.appSession, request.params.id, cancelInput.parse(request.body ?? {}).requestId)));
+server.get(`${apiPrefix}/runs/:id/events`, (request, reply) => {
   const id = request.params.id;
   const session = request.appSession;
   repository.run(session, id);
@@ -209,19 +211,23 @@ server.get('/api/runs/:id/events', (request, reply) => {
   send();
   if (!response.writableEnded) interval = setInterval(send, 450);
 });
-server.post('/api/versions/:id/preview-ticket', (request) => {
+server.post(`${apiPrefix}/versions/:id/preview-ticket`, (request) => {
   const { token, expiresAt, readinessToken, downloadName } = repository.issueTicket(request.appSession, request.params.id);
   return { url: new URL(`/p/${token}/index.html`, previewOrigin).href, expiresAt, readinessToken, downloadName };
 });
-server.get('/api/versions/:id/source', (request, reply) => {
+server.get(`${apiPrefix}/versions/:id/source`, (request, reply) => {
   const version = repository.version(request.appSession, request.params.id);
   return reply.header('Content-Disposition', `attachment; filename="source-${version.id}.json"`).send(repository.objects.get(version.source_digest));
 });
-server.get('/api/versions/:id/evidence', (request) => repository.objects.get(
+server.get(`${apiPrefix}/versions/:id/evidence`, (request) => repository.objects.get(
   repository.version(request.appSession, request.params.id).report_digest,
 ));
 
-server.get('/', async (request, reply) => reply.type('text/html').send(await readFile(resolve(frontend, 'index.html'))));
+server.get('/', async (request, reply) => {
+  const html = await readFile(resolve(frontend, 'index.html'), 'utf8');
+  return reply.type('text/html').send(singleIp ? html.replace('name="appgen-api-prefix" content="/api"',
+    `name="appgen-api-prefix" content="${apiPrefix}"`) : html);
+});
 server.get('/assets/:file', async (request, reply) => {
   const filename = request.params.file;
   if (!/^[\w-]+\.(js|css)$/.test(filename)) throw new CommandError(404, 'Asset not found');

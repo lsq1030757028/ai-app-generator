@@ -7,6 +7,7 @@ import { ComposerField, RunProgress, SpecDraft, runPaused, runProgressLabel } fr
 import './style.css';
 
 const selectedProjectKey = 'creation-workspace-project';
+const apiPrefix = document.querySelector('meta[name="appgen-api-prefix"]')?.content === '/appgen-api' ? '/appgen-api' : '/api';
 let storageScope = '';
 const scoped = (name) => storageScope + name;
 const createRequestKey = 'creation-workspace-pending-project';
@@ -76,7 +77,7 @@ function previousSelection() {
 }
 
 async function api(path, options) {
-  const response = await fetch(`/api${path}`, { ...options, signal: AbortSignal.timeout(10000) });
+  const response = await fetch(`${apiPrefix}${path}`, { ...options, signal: AbortSignal.timeout(10000) });
   const result = await response.json();
   if (!response.ok) {
     if (storageScope && response.status === 401 && path !== '/access') window.location.reload();
@@ -283,7 +284,7 @@ function RunStatus({ run, connection, pending, cancelCheck, project, check, onRe
       {status === 'waiting_for_user' && <p>{run.question}</p>}
       {committedVersion && <p>本次运行保存了版本 {committedVersion.label}。应用预览区会标明正在查看的版本。</p>}
       {inspection && <><p>{inspectedVersion && `版本 ${inspectedVersion.label}。`}{inspection.summary}</p>
-        {inspectedVersion && !project.archived_at && <a href={`/api/versions/${inspectedVersion.id}/source`}>下载所查版本的源码</a>}</>}
+        {inspectedVersion && !project.archived_at && <a href={`${apiPrefix}/versions/${inspectedVersion.id}/source`}>下载所查版本的源码</a>}</>}
       {showRecentCheck && <p>已通过 {recentCheck.results.filter(({ passed }) => passed).length}/{recentCheck.results.length} 项检查。可查看过程记录中的结果。</p>}
       {!connection && paused && <p>{status === 'queued' ? '任务进展已保留。服务恢复后会自动继续。' : '任务进展已保留。可以核对状态。'}</p>}
       {adjustmentDetail && <p>{adjustmentDetail}</p>}
@@ -562,7 +563,7 @@ function Preview({ versions, revision, setRevision, project, building }) {
     {download === 'pptx-error' && <p className="error" role="alert">文件无法打开。可以返回应用重新导出。</p>}
     {revision && !archived && <div className="preview-actions">
       <button type="button" className="secondary" aria-describedby="preview-reload-note" onClick={reloadPreview}>重新加载预览</button>
-      <a href={`/api/versions/${revision}/source`} onClick={downloadSource}>{download === 'loading' ? '正在获取源码' : '下载源码'}</a>
+      <a href={`${apiPrefix}/versions/${revision}/source`} onClick={downloadSource}>{download === 'loading' ? '正在获取源码' : '下载源码'}</a>
       <button type="button" className="secondary" disabled={evidence?.loading} onClick={showEvidence}>{evidence?.error ? '重试获取验收结果' : '查看验收结果'}</button>
     </div>}
     {revision && !archived && <p id="preview-reload-note" className="preview-version">重新加载会清空预览中的未保存输入。</p>}
@@ -835,7 +836,7 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
   useEffect(() => {
     if (!runId || !running) return;
     const after = run.events?.at(-1)?.seq ?? 0;
-    const stream = new EventSource(`/api/runs/${runId}/events?after=${after}`);
+    const stream = new EventSource(`${apiPrefix}/runs/${runId}/events?after=${after}`);
     let closed = false;
     let reading = false;
     let refreshNeeded = false;

@@ -42,6 +42,22 @@ npm start
 
 ## VPS 反向代理
 
+### 单公网 IP
+
+使用两个不同的 HTTPS 端口，例如 `8444` 做工作台，`8445` 做应用预览。两端使用覆盖这个 IP 的同一张受信任证书。先配置[邀请码](#邀请码登录)，再启动应用。
+
+```bash
+APP_GENERATION_SINGLE_IP=1 \
+APP_GENERATION_WEB_ORIGIN=https://203.0.113.10:8444 \
+APP_GENERATION_PREVIEW_ORIGIN=https://203.0.113.10:8445 \
+APP_GENERATION_INVITES_FILE="$PWD/data/appgen-invites.json" \
+bash scripts/deploy-linux.sh
+```
+
+把 [Nginx 配置示例](infra/nginx-single-ip.conf.example) 中的 IP、端口和证书路径换成部署值。仅公开两个 HTTPS 端口。工作台会话 Cookie 只匹配 `/appgen-api/`，预览网关仅转发 `/p/`，并移除 Cookie 和认证头。评委只需要工作台链接。IP 证书应配置自动续期。
+
+### 独立主机名
+
 为工作台和预览准备两个不同的域名及有效的 HTTPS 证书。两个域名可以指向同一个公网 IP。应用仍监听 `127.0.0.1`，由 Nginx 把两个域名分别转发到相应端口。公网配置必须同时使用两个 HTTPS 来源。
 
 ```bash
