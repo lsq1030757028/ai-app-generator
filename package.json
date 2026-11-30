@@ -1,0 +1,38 @@
+{
+  "name": "app-generation-agent-demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "check:model": "node scripts/check-model.mjs",
+    "check:model-settings": "node scripts/check-model-settings.mjs",
+    "check:isolation": "node scripts/check-isolation.mjs",
+    "check:appspec": "node scripts/check-appspec.mjs",
+    "check:rule-contract": "node scripts/check-rule-contract.mjs",
+    "check:generation": "node scripts/check-generation.mjs",
+    "check:storage": "node scripts/check-storage.mjs",
+    "check:local": "node scripts/check-local.mjs",
+    "check:recovery": "node scripts/check-recovery.mjs",
+    "check:clarification": "node scripts/check-clarification.mjs",
+    "build": "vite build",
+    "start": "node scripts/start-local.mjs"
+  },
+  "dependencies": {
+    "@openai/agents": "0.22.0",
+    "esbuild": "0.28.2",
+    "fastify": "5.12.8",
+    "jszip": "3.10.1",
+    "parse5": "7.3.0",
+    "playwright": "1.65.1",
+    "pptxgenjs": "4.0.1",
+    "react": "19.2.1",
+    "react-dom": "19.2.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "vite": "8.4.0"
+  }
+}

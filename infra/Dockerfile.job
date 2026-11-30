@@ -1,0 +1,8 @@
+ARG PLAYWRIGHT_BASE=mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+FROM ${PLAYWRIGHT_BASE}
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+COPY server/runner/job.mjs server/runner/contracts.mjs server/runner/platform-game.mjs server/runner/preview-policy.mjs server/runner/preview-entry.mjs ./server/runner/
+USER pwuser
+ENTRYPOINT ["timeout", "--signal=KILL", "80s", "node", "/app/server/runner/job.mjs"]

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+model-vault.key
+.model-vault-*
+.env
+.env.*
+!.env.example
