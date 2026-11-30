@@ -4,10 +4,13 @@ import Fastify from 'fastify';
 import { z } from 'zod';
 import { dataDirectory, localEnvironmentModel, previewOrigin, webListenPort, webOrigin } from './config.mjs';
 import { checkDeepSeekKey } from './model-provider.mjs';
+import { loadInvites } from './invite-access.mjs';
 import { digest } from './runner/contracts.mjs';
 import { CommandError, openRepository } from './storage/repository.mjs';
 
-const server = Fastify({ logger: false, bodyLimit: 32_000 });
+const invites = loadInvites(process.env.APP_GENERATION_INVITES_FILE);
+if (!localEnvironmentModel && !invites) throw new Error('Public workbench requires an invitation settings file');
+const server = Fastify({ logger: false, bodyLimit: 32_000, trustProxy: !localEnvironmentModel && '127.0.0.1' });
 const repository = openRepository(dataDirectory);
 const requestId = z.string().uuid();
 const boundedText = (max) => z.string().max(max).trim().min(1);
@@ -22,7 +25,14 @@ const cancelInput = z.object({ requestId: requestId.optional() });
 const lifecycleInput = z.object({ requestId, expectedRevision: z.number().int().nonnegative() });
 const frontend = resolve('dist');
 const workspaceEpoch = (session) => digest({ scope: 'workbench-recovery-v1', session });
-const environmentModels = localEnvironmentModel && process.env.APP_GENERATION_HAS_ENV_KEY === '1';
+const secure = webOrigin.protocol === 'https:' ? '; Secure' : '';
+const accessCookie = secure ? '__Host-appgen_access' : 'appgen_access';
+const cookie = (name, value, age) => `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure}`;
+const tokenFrom = (request) => request.headers.cookie?.match(new RegExp(`(?:^|;\\s*)${accessCookie}=([a-f0-9-]+)(?:;|$)`, 'u'))?.[1];
+let invitationWindow = 0;
+let verifyingInvitations = 0;
+const invitationAttempts = new Map();
+const environmentModels = !invites && localEnvironmentModel && process.env.APP_GENERATION_HAS_ENV_KEY === '1';
 const modelKeyInput = z.strictObject({
   label: boundedText(64), key: z.string().min(8).max(256).regex(/^[\x21-\x7e]+$/u),
 });
@@ -51,19 +61,52 @@ server.addHook('onRequest', async (request, reply) => {
   if (!['GET', 'HEAD'].includes(request.method) && request.headers.origin !== webOrigin.origin) {
     throw new CommandError(403, 'Invalid request origin');
   }
-  let session = request.headers.cookie?.match(/(?:^|;\s*)app_session=([a-f0-9-]+)(?:;|$)/)?.[1];
+  reply.header('Cache-Control', 'no-store');
+  if (request.url.split('?')[0] === '/api/access') return;
+  request.inviteToken = invites ? tokenFrom(request) : undefined;
+  let session = invites ? repository.inviteSession(request.inviteToken)?.owner_id
+    : request.headers.cookie?.match(/(?:^|;\s*)app_session=([a-f0-9-]+)(?:;|$)/)?.[1];
   const validSession = repository.validSession(session);
   const expectedEpoch = request.headers['x-workspace-epoch'];
-  reply.header('Cache-Control', 'no-store');
+  if (invites && !validSession) throw new CommandError(401, '请输入邀请码进入工作台。');
   if (expectedEpoch !== undefined && (!validSession || expectedEpoch !== workspaceEpoch(session))) {
     throw new CommandError(412, 'Workspace session changed');
   }
   if (!validSession) {
     session = repository.createSession();
-    const secure = webOrigin.protocol === 'https:' ? '; Secure' : '';
-    reply.header('Set-Cookie', `app_session=${session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${secure}`);
+    reply.header('Set-Cookie', cookie('app_session', session, 604800));
   }
   request.appSession = session;
+});
+
+const accessState = (owner) => ({ required: Boolean(invites), workspace: owner ? workspaceEpoch(owner) : null });
+server.get('/api/access', (request) => accessState(invites && repository.inviteSession(tokenFrom(request))?.owner_id));
+server.post('/api/access', async (request, reply) => {
+  if (!invites) return accessState();
+  const { code } = z.strictObject({ code: boundedText(128) }).parse(request.body);
+  if (Date.now() >= invitationWindow) {
+    invitationWindow = Date.now() + 60_000;
+    invitationAttempts.clear();
+  }
+  const previous = invitationAttempts.get(request.ip);
+  if ((previous ?? 0) >= 8 || verifyingInvitations >= 6 || (!previous && invitationAttempts.size >= 1024)) {
+    throw new CommandError(429, '尝试次数过多，请稍后再试。');
+  }
+  invitationAttempts.set(request.ip, (previous ?? 0) + 1);
+  verifyingInvitations++;
+  let role;
+  try { role = await invites(code); }
+  finally { verifyingInvitations--; }
+  if (!role) throw new CommandError(401, '邀请码无效。');
+  invitationAttempts.delete(request.ip);
+  const { token, owner } = repository.openInvite(role, tokenFrom(request));
+  reply.header('Set-Cookie', cookie(accessCookie, token, 604800));
+  return accessState(owner);
+});
+server.delete('/api/access', (request, reply) => {
+  repository.closeInvite(tokenFrom(request));
+  reply.header('Set-Cookie', cookie(accessCookie, '', 0));
+  return accessState();
 });
 
 server.get('/api/session', (request) => ({ epoch: workspaceEpoch(request.appSession) }));
@@ -146,7 +189,8 @@ server.get('/api/runs/:id/events', (request, reply) => {
   let lastWrite = Date.now();
   const send = () => {
     try {
-      if (!repository.validSession(session)) { response.end(); return; }
+      if (!repository.validSession(session) ||
+          (invites && repository.inviteSession(request.inviteToken)?.owner_id !== session)) { response.end(); return; }
       const events = repository.events(session, id, after);
       for (const { seq, kind, payload } of events) {
         response.write(`id: ${seq}\ndata: ${JSON.stringify({ kind, payload })}\n\n`);

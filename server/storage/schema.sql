@@ -6,6 +6,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS invite_owner (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  owner_id TEXT NOT NULL REFERENCES sessions(id)
+);
+
+CREATE TABLE IF NOT EXISTS invite_sessions (
+  token TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES sessions(id),
+  role TEXT NOT NULL CHECK(role IN ('owner','reviewer')),
+  expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL REFERENCES sessions(id),

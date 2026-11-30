@@ -1100,7 +1100,8 @@ export { isIncompleteModelResponse };
 function createRunner(reserve, modelProfile) {
   return new Runner({
     tracingDisabled: true,
-    modelProvider: modelProviderFor(modelProfile, localEnvironmentModel ? process.env.DEEPSEEK_API_KEY : undefined),
+    modelProvider: modelProviderFor(modelProfile, localEnvironmentModel && !process.env.APP_GENERATION_INVITES_FILE
+      ? process.env.DEEPSEEK_API_KEY : undefined),
     async callModelInputFilter({ modelData }) {
       if (reserve && !await reserve('model')) throw new ModelCallCapacityError();
       return modelData;

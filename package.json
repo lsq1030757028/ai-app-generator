@@ -9,6 +9,7 @@
   "scripts": {
     "check:model": "node scripts/check-model.mjs",
     "check:model-settings": "node scripts/check-model-settings.mjs",
+    "check:invite-access": "node scripts/check-invite-access.mjs",
     "check:isolation": "node scripts/check-isolation.mjs",
     "check:appspec": "node scripts/check-appspec.mjs",
     "check:rule-contract": "node scripts/check-rule-contract.mjs",

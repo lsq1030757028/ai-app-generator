@@ -2,10 +2,13 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { approvePptxDownload, defaultFrameSandbox } from '../server/runner/preview-policy.mjs';
 import { ModelSettings } from './model-settings.jsx';
+import { InviteAccess } from './invite-access.jsx';
 import { ComposerField, RunProgress, SpecDraft, runPaused, runProgressLabel } from './run-experience.jsx';
 import './style.css';
 
 const selectedProjectKey = 'creation-workspace-project';
+let storageScope = '';
+const scoped = (name) => storageScope + name;
 const createRequestKey = 'creation-workspace-pending-project';
 const createDraftNameKey = 'creation-workspace-project-name';
 const projectTitlesKey = 'creation-workspace-project-titles';
@@ -38,27 +41,27 @@ const eventLabels = {
 };
 
 function readLocal(key, fallback = null) {
-  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+  try { return JSON.parse(localStorage.getItem(scoped(key))) ?? fallback; }
   catch { return fallback; }
 }
 
 function remember(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  try { localStorage.setItem(scoped(key), JSON.stringify(value)); return true; }
   catch { return false; }
 }
 
 function lockRequestSlot(key, update) {
-  return navigator.locks?.request(`creation-workspace:${key}`, update).catch(() => false) ?? Promise.resolve(false);
+  return navigator.locks?.request(`creation-workspace:${scoped(key)}`, update).catch(() => false) ?? Promise.resolve(false);
 }
 
 function previousCreationName() {
-  try { return sessionStorage.getItem(createDraftNameKey) ?? readLocal(createRequestKey)?.draftTitle ?? ''; }
+  try { return sessionStorage.getItem(scoped(createDraftNameKey)) ?? readLocal(createRequestKey)?.draftTitle ?? ''; }
   catch { return readLocal(createRequestKey)?.draftTitle ?? ''; }
 }
 
 function viewedVersion(stash, next) {
   try {
-    const key = `${stash}:viewed-version`;
+    const key = scoped(`${stash}:viewed-version`);
     if (next === undefined) return sessionStorage.getItem(key);
     if (next === null) sessionStorage.removeItem(key);
     else sessionStorage.setItem(key, next);
@@ -67,7 +70,7 @@ function viewedVersion(stash, next) {
 
 function previousSelection() {
   try {
-    const raw = localStorage.getItem(selectedProjectKey);
+    const raw = localStorage.getItem(scoped(selectedProjectKey));
     return typeof raw === 'string' && !raw.startsWith('"') ? raw : readLocal(selectedProjectKey);
   } catch { return null; }
 }
@@ -76,6 +79,7 @@ async function api(path, options) {
   const response = await fetch(`/api${path}`, { ...options, signal: AbortSignal.timeout(10000) });
   const result = await response.json();
   if (!response.ok) {
+    if (storageScope && response.status === 401 && path !== '/access') window.location.reload();
     const error = new Error(result.error ?? '请求失败');
     error.status = response.status;
     throw error;
@@ -402,7 +406,7 @@ function OtherDrafts({ drafts, versions = [], restore, restoreAnswer, activeAnsw
 
 function LocalDraftsFromUnavailableProjects({ projects, offline = false }) {
   let localKeys;
-  try { localKeys = Object.keys(localStorage); } catch { return null; }
+  try { localKeys = Object.keys(localStorage).filter((key) => key.startsWith(storageScope)).map((key) => key.slice(storageScope.length)); } catch { return null; }
   const listed = new Set((projects ?? []).map(({ id }) => id));
   const titles = readLocal(projectTitlesKey, {});
   const missing = new Set();
@@ -1310,7 +1314,7 @@ function ProjectWorkbench({ id, focusComposer, refreshProjects, workspaceEpoch, 
   </>;
 }
 
-function Workspace() {
+function Workspace({ access }) {
   const [projects, setProjects] = useState(null);
   const [selection, setSelection] = useState(previousSelection);
   const [projectFilter, setProjectFilter] = useState('all');
@@ -1331,7 +1335,7 @@ function Workspace() {
   function saveDraftName(name) {
     draftNameRef.current = name;
     setDraftName(name);
-    try { sessionStorage.setItem(createDraftNameKey, name); return true; }
+    try { sessionStorage.setItem(scoped(createDraftNameKey), name); return true; }
     catch { return false; }
   }
 
@@ -1412,6 +1416,8 @@ function Workspace() {
     <header className="masthead">
       <div className="mark" aria-hidden="true">✦</div><h1>AI 应用生成器</h1><span className="local-status">本机运行</span>
       <ModelSettings key={workspaceEpoch} workspaceEpoch={workspaceEpoch} api={api} />
+      {access && <button type="button" className="secondary" onClick={access.logout} disabled={access.busy}>退出工作台</button>}
+      {access?.notice && <span className="error" role="alert">{access.notice}</span>}
     </header>
     <aside className="sidebar">
       <div className="sidebar-heading">
@@ -1450,4 +1456,7 @@ function Workspace() {
   </div>;
 }
 
-createRoot(document.getElementById('root')).render(<Workspace />);
+createRoot(document.getElementById('root')).render(<InviteAccess api={api} renderWorkspace={(scope, access) => {
+  storageScope = scope ? `account:${scope}:` : '';
+  return <Workspace access={access} />;
+}} />);

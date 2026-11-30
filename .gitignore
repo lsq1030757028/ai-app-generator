@@ -5,6 +5,7 @@ data/
 *.sqlite-shm
 *.sqlite-wal
 model-vault.key
+appgen-invites.json
 .model-vault-*
 .env
 .env.*

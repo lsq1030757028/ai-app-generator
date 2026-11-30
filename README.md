@@ -48,6 +48,7 @@ npm start
 APP_GENERATION_WEB_ORIGIN=https://app.example.com \
 APP_GENERATION_PREVIEW_ORIGIN=https://preview.example.com \
 APP_GENERATION_WEB_PORT=4278 APP_GENERATION_PREVIEW_PORT=4279 \
+APP_GENERATION_INVITES_FILE="$PWD/data/appgen-invites.json" \
 bash scripts/deploy-linux.sh
 ```
 
@@ -64,6 +65,7 @@ server {
         proxy_pass http://127.0.0.1:4278;
         proxy_set_header Host $http_host;
         proxy_set_header Origin $http_origin;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
 
@@ -101,7 +103,26 @@ server {
 2. 检测 Key。工作台显示是否连通，并加载该 Key 可用的模型。失效或受限的 Key 可以重新检测。
 3. 选择模型后再提交生成需求。页面显示名称、可用模型和连接状态，Key 原文由服务端保管。
 
-模型选择应用于此后提交的任务。遇到 Key 失效或限额时，在同一工作台内尝试支持同一模型的其他可用 Key。Key 跟随浏览器工作台会话，会话自创建起有效七天。会话到期后，旧 Key 停止使用并由后台回收。更换浏览器、清除工作台 Cookie 或会话到期后，需要重新配置 Key。
+模型选择应用于此后提交的任务。遇到 Key 失效或限额时，在同一工作台内尝试支持同一模型的其他可用 Key。匿名本机模式的 Key 跟随浏览器会话，会话自创建起有效七天。会话到期后，旧 Key 停止使用并由后台回收。更换浏览器、清除工作台 Cookie 或会话到期后，需要重新配置 Key。
+
+## 邀请码登录
+
+公网工作台要求先配置邀请码。工作台显示一个邀请码输入框。项目方可以在不同浏览器使用同一个码，进入同一项目方工作台。评委使用评委码后得到独立浏览器工作台，互相看不到项目和 Key。评委工作台会话有效七天，主动退出后再次登录会开启新工作台。
+
+部署人在终端输入两个不同的邀请码，配置文件保存带随机盐的校验摘要。
+
+```bash
+mkdir -p data
+read -rsp '项目方邀请码 ' owner_code; printf '\n'
+read -rsp '评委邀请码 ' reviewer_code; printf '\n'
+APPGEN_OWNER_CODE="$owner_code" APPGEN_REVIEWER_CODE="$reviewer_code" \
+  node -e 'process.stdout.write(JSON.stringify({owner:process.env.APPGEN_OWNER_CODE,reviewer:process.env.APPGEN_REVIEWER_CODE}))' \
+  | node scripts/configure-invites.mjs data/appgen-invites.json
+unset owner_code reviewer_code
+APP_GENERATION_INVITES_FILE="$PWD/data/appgen-invites.json" bash scripts/deploy-linux.sh
+```
+
+项目方 Key 保存在固定工作台，退出后重新登录仍可使用。评委 Key 随各自工作台会话到期回收。部署到公网时使用 HTTPS 和独立预览来源。
 
 已有本机设置也可通过 `DEEPSEEK_API_KEY` 环境变量继续使用。Key 可在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 管理。模型由 [DeepSeek 模型列表接口](https://api-docs.deepseek.com/api/list-models/) 加载，生成 Agent 使用 [Responses API](https://api-docs.deepseek.com/api/create-response/)。
 
@@ -130,6 +151,7 @@ Agent 编排复用 OpenAI Agents SDK。宿主根据已确认的行为选择规�
 
 - `npm run check:storage` 验证本地仓储和版本状态。
 - `npm run check:model-settings` 验证 Key 保存、状态、工作台隔离、模型选择和故障切换。该检查使用测试数据。
+- `npm run check:invite-access` 在安装了 Chrome 的环境中验证邀请码登录、退出、项目方跨浏览器回访和评委隔离。
 - `npm run check:appspec -- <Docker 镜像 ID>` 验证规格编译和隔离浏览器交互。Linux 部署日志的 Docker 输出提供镜像 ID，也可从本机 Docker 查询。
 - `npm run check:model` 和 `npm run check:generation` 使用真实 DeepSeek API 和合成需求验证模型工具与生成，需要设置 `DEEPSEEK_API_KEY`。
 - `npm run check:local`、`npm run check:recovery`、`npm run check:clarification` 在隔离数据目录运行工作台旅程，使用固定本机端口。运行前检查端口空闲。

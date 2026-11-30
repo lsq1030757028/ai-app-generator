@@ -141,6 +141,13 @@ button:disabled { background: var(--quiet); border-color: var(--line); color: va
 }
 .start-card { grid-area: form; padding: 1.4rem; }
 .start-card > p { margin: 0 0 1rem; color: var(--muted); }
+.invite-page { min-height: 100dvh; display: grid; place-items: center; padding: 1.2rem; }
+.invite-card { width: min(100%, 28rem); grid-area: auto; }
+.invite-card h1 { margin: 1rem 0; font-size: 1.5rem; }
+.invite-card form { display: grid; gap: .65rem; }
+.invite-card input { width: 100%; }
+.invite-card form button { justify-self: start; margin-top: .3rem; }
+.invite-card .error { margin: .85rem 0 0; }
 .delivery-overview {
   grid-area: delivery;
   align-self: end;

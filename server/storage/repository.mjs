@@ -45,6 +45,7 @@ export function openRepository(directory, now = Date.now) {
   const all = (sql, ...params) => db.prepare(sql).all(...params);
   const run = (sql, ...params) => db.prepare(sql).run(...params);
   const models = createModelSettings({ directory, get, all, run, now, CommandError });
+  const sessionLifetime = 7 * 24 * 60 * 60 * 1000;
   const transaction = (action, { readOnly = false } = {}) => {
     db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
     try {
@@ -190,10 +191,31 @@ export function openRepository(directory, now = Date.now) {
     close: () => db.close(),
     createSession() {
       const session = randomUUID();
-      run('INSERT INTO sessions VALUES (?, ?)', session, now() + 7 * 24 * 60 * 60 * 1000);
+      run('INSERT INTO sessions VALUES (?, ?)', session, now() + sessionLifetime);
       return session;
     },
     validSession: (session) => Boolean(session && get('SELECT id FROM sessions WHERE id = ? AND expires_at > ?', session, now())),
+    inviteSession(token) {
+      return token && get('SELECT owner_id,role FROM invite_sessions WHERE token=? AND expires_at>?', token, now());
+    },
+    openInvite(role, previousToken) {
+      return transaction(() => {
+        const previous = previousToken && get('SELECT owner_id,role FROM invite_sessions WHERE token=? AND expires_at>?', previousToken, now());
+        run('DELETE FROM invite_sessions WHERE expires_at<=? OR token=?', now(), previousToken ?? null);
+        let owner = role === 'owner' ? get('SELECT owner_id FROM invite_owner WHERE singleton=1')?.owner_id
+          : previous?.role === 'reviewer' ? previous.owner_id : null;
+        const end = now() + sessionLifetime;
+        if (!owner) {
+          owner = randomUUID();
+          run('INSERT INTO sessions VALUES (?,?)', owner, role === 'owner' ? Number.MAX_SAFE_INTEGER : end);
+          if (role === 'owner') run('INSERT INTO invite_owner VALUES (1,?)', owner);
+        } else if (role === 'reviewer') run('UPDATE sessions SET expires_at=? WHERE id=?', end, owner);
+        const token = randomUUID();
+        run('INSERT INTO invite_sessions VALUES (?,?,?,?)', token, owner, role, end);
+        return { token, owner };
+      });
+    },
+    closeInvite: (token) => { if (token) run('DELETE FROM invite_sessions WHERE token=?', token); },
     createProject(owner, title, requestId) {
       return transaction(() => {
         const titleDigest = requestId ? digest(title) : null;
