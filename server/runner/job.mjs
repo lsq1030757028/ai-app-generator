@@ -334,7 +334,14 @@ async function perform(frame, step, page, clockTime, layoutObserver) {
     : await locateStepTarget(frame, step.target);
   switch (step.action) {
     case 'platformer-play': return verifyPlatformPlay(target, page.keyboard, step.value === '' ? undefined : Number(step.value));
-    case 'click': await target.click(); return;
+    case 'click': {
+      if (!step.position) { await target.click(); return; }
+      const bounds = await target.boundingBox();
+      if (!bounds) throw new Error('Cannot position a click on an invisible target');
+      const { x, y } = step.position;
+      await target.click({ position: { x: x * bounds.width, y: y * bounds.height } });
+      return;
+    }
     case 'fill': {
       const field = step.target.by === 'label'
         ? target.locator('xpath=self::input|self::textarea|self::*[@contenteditable and @contenteditable!="false"]')
@@ -495,7 +502,7 @@ async function verify({ artifact, artifactDigest, plan, cases: legacyCases, requ
   const requirementsDigest = frozen?.digest ?? legacyDigest;
   if (!cases?.length) throw new Error('Verification plan is empty');
   if (!frozen && !inspect) planInput.parse({ question: '', goal: 'verification', cases });
-  const hasPlatformPlay = cases.some(({ steps }) => steps.some(({ action }) => action === 'platformer-play'));
+  const needsFullViewport = cases.some(({ steps }) => steps.some(({ action, position }) => action === 'platformer-play' || position));
   const token = randomUUID();
   const options = {};
   const harness = createServer((req, res) => {
@@ -519,7 +526,7 @@ async function verify({ artifact, artifactDigest, plan, cases: legacyCases, requ
         proposed = undefined;
         confirm.hidden = true;
       });</script>` : '';
-    const gameViewport = hasPlatformPlay ? ' style="display:block;width:100%;height:95vh;border:0"' : '';
+    const gameViewport = needsFullViewport ? ' style="display:block;width:100%;height:95vh;border:0"' : '';
     res.end(`${bridge}<iframe title="app"${gameViewport} sandbox="${defaultFrameSandbox}" referrerpolicy="no-referrer" src="${options.previewOrigin}/artifact/index.html"></iframe>`);
   });
   const preview = createServer((req, res) => {

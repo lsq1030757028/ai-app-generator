@@ -40,6 +40,10 @@ const step = z.object({
   action: z.enum(['click', 'fill', 'select', 'press', 'visible', 'hidden', 'text', 'value', 'checked', 'clock', 'download', 'platformer-play']),
   target: locator,
   value: z.string().max(500),
+  position: z.strictObject({
+    x: z.number().min(0.01).max(0.99),
+    y: z.number().min(0.01).max(0.99),
+  }).optional(),
   clockAbsent: z.literal(true).optional(),
   previewTextChange: z.enum(['before-input', 'after-input', 'before-navigation', 'after-navigation', 'initial-state']).optional(),
   deck: z.object({
@@ -48,6 +52,8 @@ const step = z.object({
   }).optional(),
 }).refine(({ action, value }) => action !== 'checked' || value === 'checked' || value === 'unchecked',
   { path: ['value'], message: 'A checked-state assertion expects checked or unchecked' })
+  .refine(({ action, position }) => !position || action === 'click',
+    { path: ['position'], message: 'Relative coordinates belong to a click' })
   .refine(({ action, target, value }) => action !== 'clock' || (target.by !== 'text' && clockFormats.includes(value)),
     { path: ['value'], message: 'A clock assertion needs a stable locator and a supported date or time format' })
   .refine(({ action, target }) => !target.region || action === 'clock',

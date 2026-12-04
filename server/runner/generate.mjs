@@ -12,6 +12,8 @@ import { assessRuntimeRequirements, missingRuntimeCapability, runtimeAssessmentV
 import { ModelCallCapacityError, RunFailure } from './run-failure.mjs';
 import { coversPlatformGameplay, delegatesProductChoice, isStandardPlatformDraft, isUnspecifiedPlatformGameRequest, platformGameCase, platformGameDelivery, platformGameImplementation, platformVerificationLimits, readPlatformCoinReward, standardPlatformRoute, wantsPlatformGame } from './product-behavior.mjs';
 import { compilePlatformGame } from './platform-source.mjs';
+import { rangeRoute, targetRangeProposal } from './target-range.mjs';
+import { compileTargetRange } from './target-range-source.mjs';
 import { localEnvironmentModel } from '../config.mjs';
 import { isIncompleteModelResponse, modelProviderFor } from '../model-provider.mjs';
 
@@ -1300,6 +1302,10 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
   const originalProduct = input.originalInstruction ?? input.instruction;
   const userProductFacts = [originalProduct, ...clarificationAnswers.map(({ answer }) => answer)
     .filter((answer) => !answer.startsWith('已确认的规格目标：'))];
+  if (!input.previousPlan && !input.project?.selectedVersionId && !input.mustConfirm && !input.confirmedDraft && !input.priorDraft) {
+    const range = targetRangeProposal(originalProduct, clarificationAnswers.map(({ answer }) => answer));
+    if (range) return range;
+  }
   const approvedProductFacts = input.confirmedDraft ? [input.confirmedDraft.goal, ...input.confirmedDraft.features, ...input.confirmedDraft.assumptions] : [];
   const productFacts = [previousGame ? 'platformer' : '', ...userProductFacts, ...approvedProductFacts];
   const platformGame = wantsPlatformGame(productFacts);
@@ -1598,11 +1604,12 @@ export async function planRequirements(runner, input, signal, enableSpecs, route
         `The product requires real playable platform mechanics. Use one rule with capability "missing", delivery null, and one case that includes this host-owned browser step: ${JSON.stringify(gameplayStep)}. The host replays real key input and measures movement, jumping, pickup (exactly ${pointAward} points per coin), collision, restart (zero score) and reaching the goal. Link that case to the feature that describes the whole playable level. Do not substitute observable-looking score or failure buttons. Preserve other explicitly approved features in distinct cases.`,
       ] : []),
       `When the confirmed draft has ${maxAcceptanceCases} feature entries, use exactly ${maxAcceptanceCases} rules and ${maxAcceptanceCases} cases. Include related assertions inside each feature's one case instead of making extra rules or cases for individual clauses. Source and acceptance receipts are workbench deliverables, not generated application actions.`,
-      'A distinct initial-state feature can use a read-only case with concrete visible checks before any interaction. Check actual initial values, item counts, or content rather than a page label saying it exists. The overall plan still needs user actions in its other cases.',
+      'A confirmed draft feature that explicitly requires an initial state may use its own read-only case with concrete initial values. Otherwise put initial assertions before the action in the same case that checks the resulting behavior. A standalone read-only rule is not an interactive capability.',
       'A confirmed feature that declares only the form structure can use a read-only case: assert the exact accessible name and role of each declared input, dropdown and button with visible steps before any interactions. Cover each explicitly named dropdown option with a select step in one of the executable cases. Verify submission and validation using action-and-result cases when required.',
       'Cover consequential user behaviors, including a correct output on an example with known expected result.',
+      'When restarting must reset several observable counters, exercise a real action that makes each counter nonzero before restart. Assert each named counter before and after restart, including hit counts when requested.',
       ...(groupedCapacity ? [`Use the named dropdown choices ${groupedCapacity.groups.join(', ')} and the actual booking button. Under one relevant business rule, observe all the named capacity outputs before a booking and after, checking that only the selected group loses one place. Include a real selection for each choice. In the other feature cases test rejection at the capacity limit, release on cancellation, and the approved records. Do not use checkbox rules for this workflow.`] : []),
-      'Treat a user-specified data-testid as a testid locator, never as visible text. Use an exact text locator only for the same visible text.',
+      'Use exactly role, label, text or testid for target.by. Use testid for stable data-testid locators; CSS selectors and canvas are not locator kinds. Use an exact text locator only for the same visible text.',
       'At least one case needs a real interaction. End every case with an assertion.',
       'Invent stable accessible labels if the user left the UI unspecified. Use exact English role tokens such as button and heading in role locators.',
       'Use text for rendered labels, outputs and data-testid elements. Use value only for an editable input, textarea or select located by label or editable role.',
@@ -1864,6 +1871,24 @@ export async function generateApplication({ instruction, baseFiles = {}, previou
     verification?.status === 'check_failed';
   if (!candidate && sourceDraftRestored && !retryEvidence?.buildFailure) await buildWorkspace();
   if (candidate && !verification) await verifyWorkspace();
+  if (plan.routeReason === rangeRoute && !previousPlan && !projectFacts?.selectedVersionId) {
+    const { clarificationAnswers } = requestHistory({ instruction, originalInstruction });
+    const range = targetRangeProposal(originalInstruction, clarificationAnswers.map(({ answer }) => answer));
+    if (range?.digest === plan.digest) {
+      const files = compileTargetRange();
+      if (!Object.keys(workspace.current().files).length) {
+        await onEvent('run.progress', { phase: 'generation', state: 'started' });
+        const operations = Object.entries(files).map(([path, content]) => ({ action: 'create', path, content }));
+        const seeded = await workspace.patch(workspace.current().revision, operations);
+        if (seeded.status !== 'applied') throw new Error('The target range source could not be staged');
+        await onEvent('workspace.changed', { revision: seeded.revision, paths: seeded.paths });
+      }
+      if (workspace.current().revision === digest(files) && (candidate || (await buildWorkspace()).status === 'built')) await verifyWorkspace();
+      if (hasVerifiedCandidate()) return { status: 'ready', plan, summary: plan.goal, files: workspace.current().files, build: candidate, verification, toolchain };
+      return { status: 'source_unverified', code: verification?.status === 'check_failed' ? 'verification_failed' : 'build_failed',
+        reason: 'The target range did not pass its frozen checks' };
+    }
+  }
   if (plan.route === 'source' && plan.routeReason === standardPlatformRoute && !previousPlan &&
       confirmedDraft && isUnspecifiedPlatformGameRequest([originalInstruction])) {
     const gameplay = plan.cases.flatMap(({ steps }) => steps).find(({ action }) => action === platformGameDelivery.action);
