@@ -1,6 +1,6 @@
 import { MaxTurnsExceededError } from '@openai/agents';
 import { generateApplication } from './runner/generate.mjs';
-import { isIncompleteModelResponse } from './model-provider.mjs';
+import { isIncompleteModelResponse, withModelRunDiagnostics } from './model-provider.mjs';
 import { resolveJobToolchain } from './runner/isolation.mjs';
 import { changeConfirmationPrefix, confirmsChange, specConversionQuestion } from './runner/contracts.mjs';
 import { ModelCallCapacityError, RunFailure } from './runner/run-failure.mjs';
@@ -51,7 +51,7 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
     const onEvent = (kind, payload) => {
       if (kind !== 'workspace.changed') repository.event(job.id, epoch, kind, payload);
     };
-    const result = await generate({
+    const result = await withModelRunDiagnostics({ runId: job.id, leaseEpoch: epoch }, () => generate({
       instruction, originalInstruction: job.instruction, baseFiles: baseline.files, previousPlan: baseline.previousPlan,
       userAnswers: answers.filter(({ confirmedDraft }) => !confirmedDraft).map(({ answer }) => answer),
       projectFacts: baseline.project, acceptedPlan: baseline.plan, approvedPlan, signal,
@@ -89,7 +89,7 @@ export async function executeRun(job, { repository, dailyLimit, lifetime, genera
       retryEvidence: baseline.retryEvidence,
       onSourceBuild: (candidate) => repository.saveSourceBuild(job.id, epoch, candidate),
       onEvent,
-    });
+    }));
     signal.throwIfAborted();
     if (result.status === 'needs_clarification') {
       repository.requestClarification(job.id, epoch, result.question, result.approvalPlan, { suggestion: result.suggestion, draft: result.draft });

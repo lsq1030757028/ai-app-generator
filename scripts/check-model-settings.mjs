@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModelBehaviorError, withTrace } from '@openai/agents';
-import { checkDeepSeekKey, DeepSeekResponsesModel, isIncompleteModelResponse, modelProviderFor } from '../server/model-provider.mjs';
+import { checkDeepSeekKey, DeepSeekResponsesModel, incompleteModelDiagnostics, isIncompleteModelResponse, modelProviderFor } from '../server/model-provider.mjs';
 import { RunFailure } from '../server/runner/run-failure.mjs';
 import { openRepository } from '../server/storage/repository.mjs';
 
@@ -110,6 +110,37 @@ for (const status of ['incomplete', 'failed', 'completed']) {
       { code, unsafeToReplay: true, responseStarted: true });
   }
 }
+const originalFetch = globalThis.fetch;
+try {
+  const wireRequest = { input: 'fixture', modelSettings: {}, tools: [], handoffs: [], outputType: 'text', tracing: false };
+  for (const [stream, reason, headers, expectedRequestId] of [
+    [true, 'content_filter', { 'x-request-id': 'fixture-http-1' }, 'fixture-http-1'],
+    [false, 'max_output_tokens', { 'request-id': 'fixture-http-2' }, 'fixture-http-2'],
+    [true, 'max_output_tokens', { 'x-ds-trace-id': 'fixture-deepseek-trace' }, undefined],
+    [true, 'free form body must not be logged', {}, undefined],
+    [true, 'sk-unknown-token', { 'x-request-id': 'mock-key' }, undefined],
+  ]) {
+    const frame = { id: 'fixture-response', status: 'incomplete', output: [], incomplete_details: { reason } };
+    const expected = { terminalType: 'response.incomplete', reason: ['content_filter', 'max_output_tokens'].includes(reason) ? reason : undefined,
+      requestId: expectedRequestId, responseId: 'fixture-response', model: 'deepseek-flash',
+      providerTraceId: headers['x-ds-trace-id'] };
+    globalThis.fetch = async () => new Response(stream
+      ? 'event: response.incomplete\ndata: ' + JSON.stringify({ type: 'response.incomplete', response: frame }) + '\n\n'
+      : JSON.stringify(frame),
+    { headers: { ...headers, 'content-type': stream ? 'text/event-stream' : 'application/json' } });
+    const provider = modelProviderFor(null, 'mock-key').getModel('deepseek-flash');
+    const exercise = stream ? async () => { for await (const _ of provider.getStreamedResponse(wireRequest)) {} }
+      : () => withTrace('fixture', () => provider.getResponse(wireRequest), { disabled: true });
+    await assert.rejects(exercise, (error) => {
+      assert.equal(error.code, 'model_incomplete');
+      assert.deepEqual(incompleteModelDiagnostics(error), expected);
+      return true;
+    });
+  }
+} finally {
+  globalThis.fetch = originalFetch;
+}
+
 repository.models.remove(first, a);
 assert.deepEqual(repository.models.runModel(job.id).credentials.map(({ id }) => id), [b]);
 repository.models.remove(first, b);
